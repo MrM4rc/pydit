@@ -184,7 +184,7 @@ class DependencyResolver:
                 break
 
             dep_signature = get_type_hints(dependency_method)
-            type_signature = get_type_hints(dependency_method)
+            type_signature = get_type_hints(type_method)
 
             if "return" not in dep_signature:
                 dep_signature["return"] = NoneType

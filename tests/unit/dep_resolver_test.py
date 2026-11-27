@@ -173,6 +173,44 @@ class ResolverTest(unittest.TestCase):
         with self.assertRaises(PyDitDependencyNotFoundException):
             self.resolver.resolve(Test)
 
+    def test_should_not_resolve_by_protocol_when_method_return_type_is_incompatible(self):
+        """
+        Should not resolve dependency when candidate method return type does not match protocol
+        """
+
+        class Test(Protocol):
+            @abstractmethod
+            def hello(self) -> Literal["World"]:
+                pass
+
+        class IncompatibleReturnSubclass:
+            def hello(self) -> str:
+                return "World"
+
+        injectable(IncompatibleReturnSubclass)
+
+        with self.assertRaises(PyDitDependencyNotFoundException):
+            self.resolver.resolve(Test)
+
+    def test_should_not_resolve_by_protocol_when_method_param_type_is_incompatible(self):
+        """
+        Should not resolve dependency when candidate method parameter types do not match protocol
+        """
+
+        class Test(Protocol):
+            @abstractmethod
+            def calculate(self, x: int) -> int:
+                pass
+
+        class IncompatibleParamSubclass:
+            def calculate(self, x: str) -> int:
+                return len(x)
+
+        injectable(IncompatibleParamSubclass)
+
+        with self.assertRaises(PyDitDependencyNotFoundException):
+            self.resolver.resolve(Test)
+
     def test_should_not_resolve_by_protocol_when_class_has_no_methods(self):
         """
         Should not resolve dependencies by annotations/protocol typing
