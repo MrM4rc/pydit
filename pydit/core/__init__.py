@@ -47,8 +47,8 @@ class PyDit:
         _inject_type: type[R] | Callable
         _token: str | None = None
         _get_value_fn: GetInstanceFnType[R]
-        _value: Any = None
         _singleton: bool = False
+        _attr_name: str
 
         def __init__(
             self,
@@ -64,20 +64,38 @@ class PyDit:
             self._token = token
             self._get_value_fn = get_value_fn
             self._singleton = singleton
+            self._attr_name = func.__name__
 
             if self._inject_type is None:
                 raise MissingPropertyTypeException
 
-        @override
-        def __get__(self, instance: Any, obj: Any = None) -> R:
-            if self._value is not None:
-                return self._value
+        def __set_name__(self, owner: Any, name: str) -> None:
+            self._attr_name = name
 
-            self._value = self._get_value_fn(
-                type_=self._inject_type, token=self._token, singleton=self._singleton
+        def _resolve_value(self) -> R:
+            return self._get_value_fn(
+                type_=self._inject_type,
+                token=self._token,
+                singleton=self._singleton,
             )
 
-            return self._value
+        def _get_instance_cache(self, instance: Any) -> dict[str, Any] | None:
+            return getattr(instance, "__dict__", None)
+
+        @override
+        def __get__(self, instance: Any, obj: Any = None) -> R:
+            if instance is None:
+                return cast(R, self)
+
+            cache = self._get_instance_cache(instance)
+            if cache is not None and self._attr_name in cache:
+                return cast(R, cache[self._attr_name])
+
+            resolved = self._resolve_value()
+            if cache is not None:
+                cache[self._attr_name] = resolved
+
+            return resolved
 
     def get_value(
         self,

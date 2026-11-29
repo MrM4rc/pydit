@@ -6,6 +6,9 @@ from uuid import UUID, uuid4
 import pydit
 from pydit.core.dependencies import dependencies
 from pydit.core.inject import FunctionInject
+from pydit.exceptions.cant_set_dependency_property import (
+    CantSetDependencyPropertyException,
+)
 from pydit.exceptions.missing_default_value import MissingDefaultValueException
 
 UserType = dict[str, Any]
@@ -551,6 +554,96 @@ class InjectionTest(unittest.TestCase):
 
         self.assertEqual(fn(), fn2())
         self.assertEqual(fn().id, fn2().id)
+
+    def test_should_not_share_injected_property_across_instances_when_singleton_is_false(
+        self,
+    ):
+        init_calls = 0
+
+        class Service:
+            def __init__(self):
+                nonlocal init_calls
+                init_calls += 1
+                self.id = uuid4()
+
+        class Consumer:
+            @self.pydit.inject()
+            def service(self) -> Service:
+                return cast(Any, None)
+
+        self.pydit.add_dependency(Service)
+
+        consumer_a = Consumer()
+        consumer_b = Consumer()
+
+        service_a = consumer_a.service
+        service_b = consumer_b.service
+
+        self.assertIsNot(service_a, service_b)
+        self.assertNotEqual(service_a.id, service_b.id)
+        self.assertEqual(init_calls, 2)
+        self.assertIs(consumer_a.service, service_a)
+        self.assertEqual(init_calls, 2)
+
+    def test_should_share_injected_property_across_instances_when_singleton_is_true(
+        self,
+    ):
+        init_calls = 0
+
+        class Service:
+            def __init__(self):
+                nonlocal init_calls
+                init_calls += 1
+                self.id = uuid4()
+
+        class Consumer:
+            @self.pydit.inject(singleton=True)
+            def service(self) -> Service:
+                return cast(Any, None)
+
+        self.pydit.add_dependency(Service)
+
+        consumer_a = Consumer()
+        consumer_b = Consumer()
+
+        self.assertIs(consumer_a.service, consumer_b.service)
+        self.assertEqual(init_calls, 1)
+
+    def test_should_prevent_overwriting_dependency_property_even_after_caching(self):
+        class Service:
+            def __init__(self):
+                self.id = uuid4()
+
+        class Consumer:
+            @self.pydit.inject()
+            def service(self) -> Service:
+                return cast(Any, None)
+
+        self.pydit.add_dependency(Service)
+
+        consumer = Consumer()
+        _ = consumer.service
+
+        with self.assertRaises(CantSetDependencyPropertyException):
+            consumer.service = Service()  # type: ignore[misc]
+
+    def test_should_return_descriptor_when_accessed_on_class(self):
+        init_calls = 0
+
+        class Service:
+            def __init__(self):
+                nonlocal init_calls
+                init_calls += 1
+
+        class Consumer:
+            @self.pydit.inject()
+            def service(self) -> Service:
+                return cast(Any, None)
+
+        self.pydit.add_dependency(Service)
+
+        self.assertIsInstance(Consumer.service, pydit.PyDit.DependencyProperty)
+        self.assertEqual(init_calls, 0)
 
     def _create_users(self, user_service: Any) -> list[dict[str, Any]]:
         users = [
