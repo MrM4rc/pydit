@@ -157,20 +157,25 @@ class PyDit:
             return new_args, new_kwargs
 
         def fn_injection(*args: Any, **kwargs: Any):
+            def resolve_call_arguments(*other_args: Any, **other_kwargs: Any):
+                return get_real_values_by_proxies(
+                    *[*other_args, *args], **{**other_kwargs, **kwargs}
+                )
+
             def decorator(fn: Callable[..., Any]):
 
                 @functools.wraps(fn)
                 def wrapper(*other_args: Any, **other_kwargs: Any):
-                    new_args, new_kwargs = get_real_values_by_proxies(
-                        *[*other_args, *args], **{**other_kwargs, **kwargs}
+                    new_args, new_kwargs = resolve_call_arguments(
+                        *other_args, **other_kwargs
                     )
 
                     return fn(*new_args, **new_kwargs)
 
                 @functools.wraps(fn)
                 async def async_wrapper(*other_args: Any, **other_kwargs: Any):
-                    new_args, new_kwargs = get_real_values_by_proxies(
-                        *[*other_args, *args], *{**other_kwargs, **kwargs}
+                    new_args, new_kwargs = resolve_call_arguments(
+                        *other_args, **other_kwargs
                     )
 
                     return await fn(*new_args, **new_kwargs)
