@@ -216,3 +216,19 @@ class CreateUserService:
 - [x] Singleton support
 - [x] Inject values in function calls or class constructor `__init__` based on the arguments' signatures
 - [ ] Add support for kwargs when inject values in functions
+
+## Versioning & Release Workflow
+
+PyDIT follows the `x.y.z` versioning pattern:
+
+- **`x` (Major):** Major releases introducing breaking changes.
+- **`y` (Minor):** New features and substantial backward-compatible changes.
+- **`z` (Patch):** Bug fixes and minor improvements.
+
+### Release Branches
+
+1. Check the current version in `pyproject.toml` and determine the next target version (`x.y.z`) based on the scope of changes.
+2. Create a release branch named after the target version (e.g., `1.0.3`).
+3. Accumulate all commits belonging to that release cycle into the version branch.
+4. Once all planned changes are complete, update `version` in `pyproject.toml` to match the branch name and open a Pull Request to `main`.
+

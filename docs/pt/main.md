@@ -210,3 +210,19 @@ class CreateUserService:
 - [x] Suporte ao singleton
 - [x] Injetar valores em funções ou construtores de classe `__init__` baseado na assinatura de argumentos
 - [ ] Adicionar suporte à kwargs quando injetando valores em funções
+
+## Versionamento e Fluxo de Release
+
+O PyDIT segue o padrão de versionamento `x.y.z`:
+
+- **`x` (Major):** Grandes releases contendo *breaking changes*.
+- **`y` (Minor):** Novas funcionalidades (*features*) e mudanças grandes retrocompatíveis.
+- **`z` (Patch):** Correções de bugs e pequenos ajustes.
+
+### Branches de Release
+
+1. Verifique a versão atual no `pyproject.toml` e defina a próxima versão alvo (`x.y.z`) conforme o escopo das alterações.
+2. Crie uma branch levando exatamente o nome da versão alvo (ex.: `1.0.3`).
+3. Concentre os commits referentes àquele ciclo de entrega nessa branch.
+4. Ao finalizar todas as entregas previstas para a versão, atualize o campo `version` no `pyproject.toml` e abra o Pull Request para a `main`.
+
