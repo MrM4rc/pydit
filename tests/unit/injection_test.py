@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import asyncio
 from typing import Any, Callable, Protocol, cast
 from typing_extensions import override
 import unittest
@@ -644,6 +645,57 @@ class InjectionTest(unittest.TestCase):
 
         self.assertIsInstance(Consumer.service, pydit.PyDit.DependencyProperty)
         self.assertEqual(init_calls, 0)
+
+    def test_should_forward_keyword_arguments_in_async_injected_function(self):
+        self.pydit.add_dependency(
+            {"host": "localhost", "port": 5432},
+            token="db_config",
+        )
+
+        async def fetch_user(
+            user_id: str,
+            db_config: dict[str, Any] = FunctionInject(token="db_config"),
+            **metadata: Any,
+        ) -> dict[str, Any]:
+            return {
+                "user_id": user_id,
+                "endpoint": f"{db_config['host']}:{db_config['port']}",
+                "metadata": metadata,
+            }
+
+        self.pydit.add_dependency(fetch_user, token="fetch_user")
+        fn = self.pydit.get_value(type_=fetch_user, token="fetch_user")
+
+        result = asyncio.run(fn("user-1", request_id="req-42", active=True))
+
+        self.assertEqual(
+            result,
+            {
+                "user_id": "user-1",
+                "endpoint": "localhost:5432",
+                "metadata": {"request_id": "req-42", "active": True},
+            },
+        )
+
+    def test_should_forward_keyword_only_arguments_in_async_injected_function(self):
+        self.pydit.add_dependency(
+            {"host": "localhost", "port": 5432},
+            token="db_config",
+        )
+
+        async def list_users(
+            db_config: dict[str, Any] = FunctionInject(token="db_config"),
+            *,
+            limit: int,
+        ) -> str:
+            return f"{db_config['host']}:{db_config['port']}?limit={limit}"
+
+        self.pydit.add_dependency(list_users, token="list_users")
+        fn = self.pydit.get_value(type_=list_users, token="list_users")
+
+        result = asyncio.run(fn(limit=25))
+
+        self.assertEqual(result, "localhost:5432?limit=25")
 
     def _create_users(self, user_service: Any) -> list[dict[str, Any]]:
         users = [
