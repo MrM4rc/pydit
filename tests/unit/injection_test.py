@@ -5,7 +5,6 @@ from typing_extensions import override
 import unittest
 from uuid import UUID, uuid4
 import pydit
-from pydit.core.dependencies import dependencies
 from pydit.core.inject import FunctionInject
 from pydit.exceptions.cant_set_dependency_property import (
     CantSetDependencyPropertyException,
@@ -48,7 +47,6 @@ class CircularDependencyE:
 class InjectionTest(unittest.TestCase):
     @override
     def setUp(self):
-        dependencies.clear()
         self.pydit = pydit.PyDit()
 
     def test_should_inject_by_token(self):
