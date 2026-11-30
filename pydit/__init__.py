@@ -1,5 +1,5 @@
 from .core import PyDit
-from .core.register import injectable
 from .core.inject import FunctionInject
+from .core.register import default_container, injectable
 
-__all__ = ["PyDit", "injectable", "FunctionInject"]
+__all__ = ["PyDit", "injectable", "FunctionInject", "default_container"]

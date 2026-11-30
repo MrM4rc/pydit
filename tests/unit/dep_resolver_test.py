@@ -1,11 +1,13 @@
 from abc import abstractmethod
-import unittest
-from unittest import mock
 from typing import Any, Literal, Protocol
 from typing_extensions import override
+import unittest
+from unittest import mock
+
+from pydit import PyDit, default_container, injectable
+from pydit.core.dependencies import Dependency
 from pydit.core.inject import FunctionInject
-from pydit.core.register import injectable
-from pydit.core.dependencies import Dependency, dependencies
+from pydit.core.registry import DependencyRegistry
 from pydit.core.resolver import DependencyResolver
 from pydit.exceptions.dependency_not_found import PyDitDependencyNotFoundException
 from pydit.exceptions.missing_default_value import MissingDefaultValueException
@@ -38,17 +40,17 @@ class CircularE:
 
 
 class ResolverTest(unittest.TestCase):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
         self.maxDiff = None
 
     @override
     def setUp(self):
-        dependencies.clear()
-        self.resolver = DependencyResolver()
+        self.registry = DependencyRegistry()
+        self.resolver = DependencyResolver(self.registry)
 
     def test_should_resolve_dependencies_by_token(self):
-        injectable(
+        self.registry.register(
             {"host": "localhost", "port": 1234, "user": "user", "password": "teste"},
             token="db_credentials",
         )
@@ -91,7 +93,7 @@ class ResolverTest(unittest.TestCase):
             def ops(self):
                 pass
 
-        injectable(Subclass)
+        self.registry.register(Subclass)
 
         dep = self.resolver.resolve(Test)
 
@@ -131,7 +133,7 @@ class ResolverTest(unittest.TestCase):
             def meow(self) -> Literal["🐱"]:
                 return "🐱"
 
-        injectable(Subclass)
+        self.registry.register(Subclass)
 
         dep = self.resolver.resolve(Test)
 
@@ -168,14 +170,16 @@ class ResolverTest(unittest.TestCase):
             def hello(self) -> Literal["World"]:
                 return "World"
 
-        injectable(IncompatibleSubclass)
+        self.registry.register(IncompatibleSubclass)
 
         with self.assertRaises(PyDitDependencyNotFoundException):
             self.resolver.resolve(Test)
 
-    def test_should_not_resolve_by_protocol_when_method_return_type_is_incompatible(self):
+    def test_should_not_resolve_by_protocol_when_method_return_type_is_incompatible(
+        self,
+    ):
         """
-        Should not resolve dependency when candidate method return type does not match protocol
+        Should not resolve when candidate method return type does not match protocol
         """
 
         class Test(Protocol):
@@ -187,14 +191,16 @@ class ResolverTest(unittest.TestCase):
             def hello(self) -> str:
                 return "World"
 
-        injectable(IncompatibleReturnSubclass)
+        self.registry.register(IncompatibleReturnSubclass)
 
         with self.assertRaises(PyDitDependencyNotFoundException):
             self.resolver.resolve(Test)
 
-    def test_should_not_resolve_by_protocol_when_method_param_type_is_incompatible(self):
+    def test_should_not_resolve_by_protocol_when_method_param_type_is_incompatible(
+        self,
+    ):
         """
-        Should not resolve dependency when candidate method parameter types do not match protocol
+        Should not resolve when candidate method parameter types do not match protocol
         """
 
         class Test(Protocol):
@@ -206,7 +212,7 @@ class ResolverTest(unittest.TestCase):
             def calculate(self, x: str) -> int:
                 return len(x)
 
-        injectable(IncompatibleParamSubclass)
+        self.registry.register(IncompatibleParamSubclass)
 
         with self.assertRaises(PyDitDependencyNotFoundException):
             self.resolver.resolve(Test)
@@ -232,8 +238,8 @@ class ResolverTest(unittest.TestCase):
 
             pass
 
-        injectable(12, token="some_number")
-        injectable(IncompatibleSubclass)
+        self.registry.register(12, token="some_number")
+        self.registry.register(IncompatibleSubclass)
 
         with self.assertRaises(PyDitDependencyNotFoundException):
             self.resolver.resolve(Test)
@@ -243,7 +249,7 @@ class ResolverTest(unittest.TestCase):
             def __init__(self, value: int):
                 self.value = value
 
-        injectable(Test)
+        self.registry.register(Test)
 
         with self.assertRaises(MissingDefaultValueException) as context:
             self.resolver.resolve(Test)
@@ -255,7 +261,7 @@ class ResolverTest(unittest.TestCase):
                 self.value = value
                 self.name = name
 
-        injectable(TestWithMultipleParams)
+        self.registry.register(TestWithMultipleParams)
 
         with self.assertRaises(MissingDefaultValueException) as context:
             self.resolver.resolve(TestWithMultipleParams)
@@ -263,8 +269,8 @@ class ResolverTest(unittest.TestCase):
         self.assertEqual("value", context.exception.parameter_name)
 
     def test_should_resolve_dependency_with_constructor_params(self):
-        injectable(30, token="refresh_time")
-        injectable(
+        self.registry.register(30, token="refresh_time")
+        self.registry.register(
             {"host": "localhost", "port": 1234, "user": "user", "password": "teste"},
             token="db_credentials",
         )
@@ -278,7 +284,7 @@ class ResolverTest(unittest.TestCase):
                 self.refresh_time = refresh_time
                 self.db_credentials = db_credentials
 
-        injectable(Test)
+        self.registry.register(Test)
 
         dep = self.resolver.resolve(Test)
 
@@ -314,9 +320,8 @@ class ResolverTest(unittest.TestCase):
         )
 
     def test_should_resolve_circular_dependencies_with_one_level(self):
-
-        injectable(CircularA)
-        injectable(CircularB)
+        self.registry.register(CircularA)
+        self.registry.register(CircularB)
 
         dep = self.resolver.resolve(CircularA)
 
@@ -356,14 +361,11 @@ class ResolverTest(unittest.TestCase):
         )
 
     def test_should_resolve_circular_dependencies_with_multiple_levels(self):
-
-        injectable(CircularC)
-        injectable(CircularD)
-        injectable(CircularE)
+        self.registry.register(CircularC)
+        self.registry.register(CircularD)
+        self.registry.register(CircularE)
 
         dep = self.resolver.resolve(CircularC)
-
-        print(dep)
 
         self.assertEqual(
             dep,
@@ -409,3 +411,16 @@ class ResolverTest(unittest.TestCase):
                 )
             ],
         )
+
+    def test_should_register_into_default_container_via_injectable_without_leak(self):
+        self.addCleanup(default_container.clear)
+        default_container.clear()
+
+        injectable({"env": "legacy"}, token="legacy_cfg")
+        isolated = PyDit()
+
+        self.assertEqual(
+            default_container.get_value(token="legacy_cfg"), {"env": "legacy"}
+        )
+        with self.assertRaises(PyDitDependencyNotFoundException):
+            isolated.get_value(token="legacy_cfg")
