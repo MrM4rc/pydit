@@ -3,14 +3,13 @@ from time import time
 from types import MappingProxyType, NoneType
 from typing import Any, Callable, Literal, cast, get_type_hints
 
-from pydit.adapters.logging.interfaces.logger import LoggerInterface
 from pydit.core.dependencies import Dependency, EmptyDependency
 from pydit.core.registry import DependencyRegistry
 from pydit.exceptions.dependency_not_found import PyDitDependencyNotFoundException
 from pydit.exceptions.missing_default_value import MissingDefaultValueException
 from pydit.types.dependency import IDependency
 from pydit.utils.is_dunder import is_dunder
-from pydit.utils.logging import get_logger
+from pydit.utils.logging import LoggerInterface, get_logger
 from pydit.utils.remove_dunders import remove_dunders
 from pydit.utils.remove_private_protected import remove_private_and_protected_items
 
@@ -28,7 +27,9 @@ class DependencyResolver:
         logger: LoggerInterface | None = None,
     ) -> None:
         self._registry = registry if registry is not None else DependencyRegistry()
-        self.logger = logger if logger is not None else get_logger("pydit.core.resolver")
+        self.logger: LoggerInterface = (
+            logger if logger is not None else get_logger("pydit.core.resolver")
+        )
 
     def resolve(
         self,
