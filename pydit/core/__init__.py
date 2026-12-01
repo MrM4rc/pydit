@@ -11,7 +11,7 @@ from pydit.exceptions.missing_property_type import MissingPropertyTypeException
 from pydit.types.dependency import IDependency
 from pydit.types.dependency_property import DependencyPropertyType
 from pydit.types.dependency_proxy import DependencyProxy
-from pydit.utils.logging import get_logger
+from pydit.utils.logging import LoggerInterface, NoOpLogger
 
 
 R = TypeVar("R")
@@ -73,16 +73,15 @@ def _wrap_injected_function(
 class PyDit:
     """Isolated dependency injection container."""
 
-    def __init__(self) -> None:
+    def __init__(self, logger: LoggerInterface | None = None) -> None:
         self._registry = DependencyRegistry()
-        self._logger = get_logger("pydit.core.resolver")
-        self._dep_resolver = DependencyResolver(self._registry, logger=self._logger)
+        self._dep_resolver = DependencyResolver(self._registry, logger=logger)
         self._singleton_instances: dict[Any, Any] = {}
         self._singleton_lock = threading.RLock()
 
     def disable_logging(self) -> None:
         """Disable logging for this container instance only."""
-        self._logger.disable()
+        self._dep_resolver.logger = NoOpLogger()
 
     def clear(self) -> None:
         """Clear all registered dependencies and cached singletons in this container."""
