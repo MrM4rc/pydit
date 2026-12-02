@@ -1,10 +1,11 @@
 import inspect
 from time import time
-from types import MappingProxyType, NoneType
+from types import MappingProxyType
 from typing import Any, Callable, Literal, cast, get_type_hints
 
 from pydit.core.dependencies import Dependency, EmptyDependency
 from pydit.core.registry import DependencyRegistry
+from pydit.core.signature import are_method_signatures_compatible
 from pydit.exceptions.dependency_not_found import PyDitDependencyNotFoundException
 from pydit.exceptions.missing_default_value import MissingDefaultValueException
 from pydit.types.dependency import IDependency
@@ -16,6 +17,18 @@ from pydit.utils.remove_private_protected import remove_private_and_protected_it
 
 DependencyMapping = list[tuple[IDependency, "DependencyMapping", bool]]
 SolvedTypesCache = dict[type[Any] | Callable[..., Any], DependencyMapping]
+
+
+def _is_staticmethod(owner: Any, attr_name: str) -> bool:
+    """Check owner's MRO directly to detect a staticmethod without getattr_static."""
+    cls = owner if isinstance(owner, type) else type(owner)
+    mro: tuple[type[Any], ...] | None = getattr(cls, "__mro__", None)
+    if mro is None:
+        return False
+    for base in mro:
+        if attr_name in base.__dict__:
+            return isinstance(base.__dict__[attr_name], staticmethod)
+    return False
 
 
 class DependencyResolver:
@@ -169,12 +182,12 @@ class DependencyResolver:
             if dependency_method is None or not inspect.isfunction(dependency_method):
                 return False
 
-            dep_signature = get_type_hints(dependency_method)
-            type_signature = get_type_hints(type_method)
-            dep_signature.setdefault("return", NoneType)
-            type_signature.setdefault("return", NoneType)
-
-            if type_signature != dep_signature:
+            if not are_method_signatures_compatible(
+                type_method,
+                dependency_method,
+                is_proto_static=_is_staticmethod(type_, method_name),
+                is_dep_static=_is_staticmethod(dep_klass, method_name),
+            ):
                 return False
 
         return True

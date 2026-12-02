@@ -1,5 +1,6 @@
 from abc import abstractmethod
-from typing import Any, Literal, Protocol
+from functools import wraps
+from typing import Any, Callable, Literal, Protocol
 from typing_extensions import override
 import unittest
 from unittest import mock
@@ -37,6 +38,18 @@ class CircularD:
 class CircularE:
     def __init__(self, c: CircularC = FunctionInject()):
         self.c = c
+
+
+class ForwardPayload:
+    pass
+
+
+def _identity_wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return fn(*args, **kwargs)
+
+    return wrapper
 
 
 class ResolverTest(unittest.TestCase):
@@ -424,3 +437,95 @@ class ResolverTest(unittest.TestCase):
         )
         with self.assertRaises(PyDitDependencyNotFoundException):
             isolated.get_value(token="legacy_cfg")
+
+    def test_should_reject_untyped_protocol_method_with_mismatched_arity_or_name(self):
+        class SenderProtocol(Protocol):
+            @abstractmethod
+            def send(self, recipient, message):
+                pass
+
+        class WrongAritySender:
+            def send(self, recipient):
+                pass
+
+        class WrongNameSender:
+            def send(self, target, message):
+                pass
+
+        self.registry.register(WrongAritySender)
+        self.registry.register(WrongNameSender)
+
+        with self.assertRaises(PyDitDependencyNotFoundException):
+            self.resolver.resolve(SenderProtocol)
+
+        class CompatibleSender:
+            def send(self, recipient, message, priority=0):
+                pass
+
+        self.registry.register(CompatibleSender)
+        dep = self.resolver.resolve(SenderProtocol)
+        self.assertEqual(dep[0][0].value, CompatibleSender)
+
+    def test_should_resolve_protocol_method_using_variadic_candidate(self):
+        class ProcessorProtocol(Protocol):
+            @abstractmethod
+            def process(self, item_id: int, *, dry_run: bool = False) -> str:
+                pass
+
+        class VariadicProcessor:
+            def process(self, *args: Any, **kwargs: Any) -> str:
+                return "ok"
+
+        self.registry.register(VariadicProcessor)
+        dep = self.resolver.resolve(ProcessorProtocol)
+        self.assertEqual(dep[0][0].value, VariadicProcessor)
+
+    def test_should_resolve_protocol_method_with_compatible_param_kinds_and_defaults(
+        self,
+    ):
+        class FormatterProtocol(Protocol):
+            @abstractmethod
+            def format_value(
+                self, raw: int, /, label: str, *, uppercase: bool
+            ) -> str:
+                pass
+
+        class CompatibleFormatter:
+            def format_value(
+                self,
+                value: int,
+                label: str = "item",
+                uppercase: bool = False,
+                *,
+                prefix: str = "",
+            ) -> str:
+                return f"{prefix}{label}:{value}"
+
+        self.registry.register(CompatibleFormatter)
+        dep = self.resolver.resolve(FormatterProtocol)
+        self.assertEqual(dep[0][0].value, CompatibleFormatter)
+
+    def test_should_resolve_protocol_with_forward_refs_wrapped_and_static_methods(
+        self,
+    ):
+        class ServiceProtocol(Protocol):
+            @staticmethod
+            def build_tag(name: str) -> str:
+                pass
+
+            @abstractmethod
+            def handle(self, payload: "ForwardPayload") -> list["ForwardPayload"]:
+                pass
+
+        class ConcreteService:
+            @staticmethod
+            def build_tag(name: str) -> str:
+                return name.upper()
+
+            @_identity_wrap
+            def handle(self, payload: ForwardPayload) -> list[ForwardPayload]:
+                return [payload]
+
+        self.registry.register(ConcreteService)
+        dep = self.resolver.resolve(ServiceProtocol)
+        self.assertEqual(dep[0][0].value, ConcreteService)
