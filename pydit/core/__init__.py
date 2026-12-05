@@ -3,7 +3,6 @@ import functools
 import inspect
 import threading
 from typing import Any, Callable, Protocol, TypeVar, cast, get_type_hints, overload
-from typing_extensions import override
 
 from pydit.core.registry import DependencyRegistry
 from pydit.core.resolver import DependencyMapping, DependencyResolver
@@ -229,7 +228,6 @@ class PyDit:
         def _get_instance_cache(self, instance: Any) -> dict[str, Any] | None:
             return getattr(instance, "__dict__", None)
 
-        @override
         def __get__(self, instance: Any, obj: Any = None) -> R:
             if instance is None:
                 return cast(R, self)
