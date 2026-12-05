@@ -2,19 +2,24 @@ from collections.abc import Sequence
 import functools
 import inspect
 import threading
-from typing import Any, Callable, Protocol, TypeVar, cast, get_type_hints
+from typing import Any, Callable, Protocol, TypeVar, cast, get_type_hints, overload
 from typing_extensions import override
 
 from pydit.core.registry import DependencyRegistry
 from pydit.core.resolver import DependencyMapping, DependencyResolver
+from pydit.exceptions.circular_factory_dependency import (
+    CircularFactoryDependencyException,
+)
 from pydit.exceptions.missing_property_type import MissingPropertyTypeException
 from pydit.types.dependency import IDependency
 from pydit.types.dependency_property import DependencyPropertyType
-from pydit.types.dependency_proxy import DependencyProxy
+from pydit.types.dependency_proxy import DependencyProxy, UnresolvedDependency
 from pydit.utils.logging import LoggerInterface, NoOpLogger
 
 
 R = TypeVar("R")
+F = TypeVar("F", bound=Callable[..., Any])
+_MISSING: Any = object()
 
 
 class GetInstanceFnType(Protocol[R]):
@@ -26,21 +31,38 @@ class GetInstanceFnType(Protocol[R]):
     ) -> R: ...
 
 
+def _creates_proxy_cycle(proxy: DependencyProxy, target: Any) -> bool:
+    """Return True if assigning target to proxy creates a proxy reference cycle."""
+    seen: set[int] = set()
+    current = target
+
+    while isinstance(current, DependencyProxy):
+        if current is proxy or id(current) in seen:
+            return True
+        seen.add(id(current))
+        current = getattr(current, "_pydit_value")
+
+    return False
+
+
+def _unwrap_proxy(value: Any) -> Any:
+    """Unwrap nested DependencyProxy instances and guard against unresolved cycles."""
+    seen: set[int] = set()
+    while isinstance(value, DependencyProxy):
+        if id(value) in seen:
+            raise CircularFactoryDependencyException("<cyclic proxy>")
+        seen.add(id(value))
+        value = getattr(value, "_pydit_value")
+    if isinstance(value, UnresolvedDependency):
+        raise CircularFactoryDependencyException(value.dependency_name)
+    return value
+
+
 def _unwrap_proxies(
     args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[list[Any], dict[str, Any]]:
-    new_args = [
-        getattr(arg, "_pydit_value") if isinstance(arg, DependencyProxy) else arg
-        for arg in args
-    ]
-    new_kwargs = {
-        key: (
-            getattr(val, "_pydit_value")
-            if isinstance(val, DependencyProxy)
-            else val
-        )
-        for key, val in kwargs.items()
-    }
+    new_args = [_unwrap_proxy(arg) for arg in args]
+    new_kwargs = {key: _unwrap_proxy(val) for key, val in kwargs.items()}
     return new_args, new_kwargs
 
 
@@ -70,6 +92,29 @@ def _wrap_injected_function(
     return sync_wrapper
 
 
+def _invoke_factory(
+    factory: Callable[..., Any], resolved_args: Sequence[Any]
+) -> Any:
+    """Invoke a factory callable, binding positional and keyword-only parameters."""
+    call_args: list[Any] = []
+    call_kwargs: dict[str, Any] = {}
+
+    parameters = [
+        param
+        for param in inspect.signature(factory).parameters.values()
+        if param.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ]
+
+    for param, arg in zip(parameters, resolved_args, strict=True):
+        if param.kind == inspect.Parameter.KEYWORD_ONLY:
+            call_kwargs[param.name] = arg
+        else:
+            call_args.append(arg)
+
+    return factory(*call_args, **call_kwargs)
+
+
 class PyDit:
     """Isolated dependency injection container."""
 
@@ -97,6 +142,38 @@ class PyDit:
             if existing is not None:
                 self._singleton_instances.pop(self._get_singleton_key(existing), None)
             self._registry.register(value, token=token)
+
+    def add_factory(
+        self, factory: Callable[..., Any], token: str | None = None
+    ) -> None:
+        """Register a factory callable and invalidate any cached singleton."""
+        with self._singleton_lock:
+            resolved_token = self._registry.resolve_token(factory, token)
+            existing = self._registry.get_by_token(resolved_token)
+            self._registry.register_factory(factory, token=token)
+            if existing is not None:
+                self._singleton_instances.pop(self._get_singleton_key(existing), None)
+
+    @overload
+    def factory(self, fn: F, *, token: str | None = None) -> F:
+        pass
+
+    @overload
+    def factory(self, *, token: str | None = None) -> Callable[[F], F]:
+        pass
+
+    def factory(self, fn: Any = _MISSING, *, token: str | None = None) -> Any:
+        """Register or decorate a factory callable bound to this container."""
+        if fn is _MISSING:
+
+            def decorator(target: F) -> F:
+                self.add_factory(target, token=token)
+                return target
+
+            return decorator
+
+        self.add_factory(fn, token=token)
+        return fn
 
     def inject(
         self, *, token: str | None = None, singleton: bool = False
@@ -168,6 +245,8 @@ class PyDit:
             return resolved
 
     def _get_singleton_key(self, dependency: IDependency) -> Any:
+        if dependency.is_factory:
+            return ("factory", dependency.token)
         value = dependency.value
         if getattr(value, "__hash__", None) is not None:
             try:
@@ -211,20 +290,18 @@ class PyDit:
     ) -> R:
         if not callable(dependency.value):
             result = cast(R, dependency.value)
-        else:
-            result = cast(R, self._instantiate_type(resolver_response)[0])
+            if singleton:
+                self._singleton_instances[singleton_key] = result
+            return result
 
-        if singleton:
-            self._singleton_instances[singleton_key] = result
-
-        return result
+        return cast(R, self._instantiate_type(resolver_response)[0])
 
     def _instantiate_type(
         self,
         resolver_response: DependencyMapping,
-        solved_klasses: dict[type[Any] | Callable[..., Any], Any] | None = None,
+        solved_klasses: dict[Any, Any] | None = None,
     ) -> list[Any]:
-        active_solved: dict[type[Any] | Callable[..., Any], Any] = (
+        active_solved: dict[Any, Any] = (
             {} if solved_klasses is None else solved_klasses
         )
         response: list[Any] = []
@@ -243,24 +320,25 @@ class PyDit:
         dependency: IDependency,
         parameters: DependencyMapping,
         is_singleton: bool,
-        solved_klasses: dict[type[Any] | Callable[..., Any], Any],
+        solved_klasses: dict[Any, Any],
     ) -> Any:
         if not callable(dependency.value):
             return dependency.value
 
+        cache_key = self._get_singleton_key(dependency)
+
         if is_singleton:
-            singleton_key = self._get_singleton_key(dependency)
             with self._singleton_lock:
-                if singleton_key in self._singleton_instances:
-                    return self._singleton_instances[singleton_key]
-                if dependency.value in solved_klasses:
-                    return solved_klasses[dependency.value]
+                if cache_key in self._singleton_instances:
+                    return self._singleton_instances[cache_key]
+                if cache_key in solved_klasses:
+                    return solved_klasses[cache_key]
                 return self._build_and_populate(
-                    dependency, parameters, solved_klasses, singleton_key
+                    dependency, parameters, solved_klasses, cache_key
                 )
 
-        if dependency.value in solved_klasses:
-            return solved_klasses[dependency.value]
+        if cache_key in solved_klasses:
+            return solved_klasses[cache_key]
 
         return self._build_and_populate(dependency, parameters, solved_klasses)
 
@@ -268,26 +346,74 @@ class PyDit:
         self,
         dependency: IDependency,
         parameters: DependencyMapping,
-        solved_klasses: dict[type[Any] | Callable[..., Any], Any],
-        singleton_key: Any | None = None,
+        solved_klasses: dict[Any, Any],
+        singleton_key: Any = None,
     ) -> Any:
-        proxies: list[DependencyProxy] = [DependencyProxy(None) for _ in parameters]
+        if dependency.is_factory:
+            return self._build_factory(
+                dependency, parameters, solved_klasses, singleton_key
+            )
+        return self._build_class_or_function(
+            dependency, parameters, solved_klasses, singleton_key
+        )
+
+    def _build_factory(
+        self,
+        dependency: IDependency,
+        parameters: DependencyMapping,
+        solved_klasses: dict[Any, Any],
+        singleton_key: Any = None,
+    ) -> Any:
+        cache_key = self._get_singleton_key(dependency)
+        placeholder = DependencyProxy(UnresolvedDependency(dependency.token))
+        solved_klasses[cache_key] = placeholder
+
+        try:
+            solved_params = (
+                self._instantiate_type(parameters, solved_klasses)
+                if parameters
+                else []
+            )
+            solved = _invoke_factory(dependency.value, solved_params)
+            if _creates_proxy_cycle(placeholder, solved):
+                raise CircularFactoryDependencyException(dependency.token)
+            setattr(placeholder, "_pydit_value", solved)
+            if singleton_key is not None:
+                self._singleton_instances[singleton_key] = solved
+            return solved
+        finally:
+            solved_klasses.pop(cache_key, None)
+
+    def _build_class_or_function(
+        self,
+        dependency: IDependency,
+        parameters: DependencyMapping,
+        solved_klasses: dict[Any, Any],
+        singleton_key: Any = None,
+    ) -> Any:
+        cache_key = self._get_singleton_key(dependency)
+        proxies: list[DependencyProxy] = [
+            DependencyProxy(UnresolvedDependency(param_dep.token))
+            for param_dep, _, _ in parameters
+        ]
 
         if inspect.isclass(dependency.value):
             solved = dependency.value(*proxies)
         else:
             solved = _wrap_injected_function(dependency.value, proxies)
 
-        solved_klasses[dependency.value] = solved
-        if singleton_key is not None:
-            self._singleton_instances[singleton_key] = solved
+        solved_klasses[cache_key] = solved
 
         try:
             if parameters:
                 solved_params = self._instantiate_type(parameters, solved_klasses)
                 for proxy, real in zip(proxies, solved_params):
+                    if _creates_proxy_cycle(proxy, real):
+                        raise CircularFactoryDependencyException(dependency.token)
                     setattr(proxy, "_pydit_value", real)
+            if singleton_key is not None:
+                self._singleton_instances[singleton_key] = solved
         finally:
-            solved_klasses.pop(dependency.value, None)
+            solved_klasses.pop(cache_key, None)
 
         return solved

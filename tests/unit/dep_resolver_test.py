@@ -438,6 +438,41 @@ class ResolverTest(unittest.TestCase):
         with self.assertRaises(PyDitDependencyNotFoundException):
             isolated.get_value(token="legacy_cfg")
 
+    def test_should_support_injectable_as_decorator_and_return_original_target(self):
+        self.addCleanup(default_container.clear)
+        default_container.clear()
+
+        @injectable
+        class BareService:
+            def ping(self) -> str:
+                return "bare"
+
+        @injectable()
+        class ParensService:
+            def ping(self) -> str:
+                return "parens"
+
+        @injectable(token="greet_fn")
+        def greet(name: str) -> str:
+            return f"hi {name}"
+
+        self.assertIsNotNone(BareService)
+        self.assertIsNotNone(ParensService)
+        self.assertIsNotNone(greet)
+        self.assertEqual(BareService().ping(), "bare")
+        self.assertEqual(ParensService().ping(), "parens")
+        self.assertEqual(greet("world"), "hi world")
+
+        self.assertEqual(default_container.get_value(BareService).ping(), "bare")
+        self.assertEqual(default_container.get_value(ParensService).ping(), "parens")
+        self.assertEqual(default_container.get_value(token="greet_fn")("pydit"), "hi pydit")
+
+        returned_cfg = injectable({"env": "direct"}, token="direct_cfg")
+        self.assertEqual(returned_cfg, {"env": "direct"})
+        returned_none = injectable(None, token="nullable")
+        self.assertIsNone(returned_none)
+        self.assertIsNone(default_container.get_value(token="nullable"))
+
     def test_should_reject_untyped_protocol_method_with_mismatched_arity_or_name(self):
         class SenderProtocol(Protocol):
             @abstractmethod

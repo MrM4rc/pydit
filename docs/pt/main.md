@@ -201,12 +201,43 @@ class CreateUserService:
     print(self.other_property)
 ```
 
+### Factories
+
+Registre funções *factory* quando dependências precisarem de construção em tempo de execução (ex.: leitura de variáveis de ambiente, construtores alternativos como `Client.from_url(...)` ou escolha dinâmica de implementação):
+
+```python
+from pydit import FunctionInject, PyDit, injectable_factory
+
+pydit = PyDit()
+
+def make_db_client(
+  settings: AppSettings = FunctionInject(),
+  logger: LoggerProtocol = FunctionInject(singleton=True),
+) -> DatabaseClient:
+  return DatabaseClient.from_url(settings.db_url, logger=logger)
+
+pydit.add_factory(make_db_client)
+# Ou como decorator:
+# @pydit.factory
+# @pydit.factory(token="db_client")
+# Ou usando o container padrão:
+# injectable_factory(make_db_client)
+# @injectable_factory
+# @injectable_factory(token="db_client")
+```
+
+- **Resolução por tipo de retorno e `Protocol`**: O PyDIT indexa a anotação de retorno da factory (`-> DatabaseClient` ou `-> SomeProtocol`) para resolução por herança ou compatibilidade de `Protocol`. Caso não haja anotação de classe/`Protocol`, informe um `token` explícito.
+- **DI dentro de factories**: Parâmetros da factory aceitam `FunctionInject(...)` (incluindo factories aninhadas e `singleton=True`). Parâmetros sem anotação de DI e sem valor padrão lançam `MissingDefaultValueException`.
+- **Cache de singleton**: Ao resolver uma factory com `singleton=True`, ela é executada uma única vez e a instância retornada fica em cache (invalidado ao re-registrar ou chamar `clear()`).
+- **Dependências circulares**: Ciclos envolvendo factories (ex.: `Factory -> Class -> Factory`) são suportados via placeholders `DependencyProxy`. Acessar atributos/métodos de um proxy circular ainda não resolvido *durante a execução da factory* lança `CircularFactoryDependencyException` — armazene a dependência injetada e acesse-a após a construção concluir.
+
 ## Features:
 
 - [x] Injetar valores baseado na assinatura de tipos
 - [x] Injetar valores baseado na herança de classes
 - [x] Injetar valores via tokens
 - [x] Resolve dependencias do tipo função, chamando a dependência e injetando seu resultado
+- [x] Funções factory para construção de dependências em tempo de execução
 - [x] Suporte ao singleton
 - [x] Injetar valores em funções ou construtores de classe `__init__` baseado na assinatura de argumentos
 - [ ] Adicionar suporte à kwargs quando injetando valores em funções

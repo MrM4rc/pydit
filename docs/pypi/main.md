@@ -203,12 +203,43 @@ class CreateUserService:
     print(self.other_property)
 ```
 
+### Factories
+
+Register factory callables when dependencies require runtime construction (e.g., reading environment variables, calling alternative constructors like `Client.from_url(...)`, or choosing an implementation dynamically):
+
+```python
+from pydit import FunctionInject, PyDit, injectable_factory
+
+pydit = PyDit()
+
+def make_db_client(
+  settings: AppSettings = FunctionInject(),
+  logger: LoggerProtocol = FunctionInject(singleton=True),
+) -> DatabaseClient:
+  return DatabaseClient.from_url(settings.db_url, logger=logger)
+
+pydit.add_factory(make_db_client)
+# Or as a decorator:
+# @pydit.factory
+# @pydit.factory(token="db_client")
+# Or using the default container:
+# injectable_factory(make_db_client)
+# @injectable_factory
+# @injectable_factory(token="db_client")
+```
+
+- **Return-type & Protocol resolution**: PyDIT indexes the factory's return type annotation (`-> DatabaseClient` or `-> SomeProtocol`) for subclass and `Protocol` matching. If no class or `Protocol` return annotation is declared, provide an explicit `token`.
+- **DI inside factories**: Factory parameters support `FunctionInject(...)` (including nested factories and `singleton=True`). Unannotated parameters without default values raise `MissingDefaultValueException`.
+- **Singleton caching**: Resolving a factory with `singleton=True` invokes it once and caches the produced instance (invalidated on re-registration or `clear()`).
+- **Circular dependencies**: Cycles involving factories (e.g. `Factory -> Class -> Factory`) are supported through lazy `DependencyProxy` placeholders. Eagerly accessing attributes/methods of an unresolved circular proxy *while the factory is still executing* raises `CircularFactoryDependencyException` — store the injected dependency and access it after construction completes.
+
 ## Features:
 
 - [x] Inject values based on type signature
 - [x] Inject values based on inheritance
 - [x] Inject values via token
 - [x] Resolves function dependencies, calling and injecting the call result
+- [x] Factory functions for runtime dependency construction
 - [x] Singleton support
 - [x] Inject values in function calls or class constructor `__init__` based on the arguments' signatures
 - [ ] Add support for kwargs when inject values in functions
