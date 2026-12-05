@@ -16,7 +16,7 @@ from pydit.utils.remove_private_protected import remove_private_and_protected_it
 
 
 DependencyMapping = list[tuple[IDependency, "DependencyMapping", bool]]
-SolvedTypesCache = dict[type[Any] | Callable[..., Any], DependencyMapping]
+SolvedTypesCache = dict[str, DependencyMapping]
 
 
 def _is_staticmethod(owner: Any, attr_name: str) -> bool:
@@ -124,13 +124,17 @@ class DependencyResolver:
             return []
 
         active_solved: SolvedTypesCache = {} if solved_types is None else solved_types
-        if dependency.value in active_solved:
-            return active_solved[dependency.value]
+        if dependency.token in active_solved:
+            return active_solved[dependency.token]
 
         dependency_mapping: DependencyMapping = []
-        active_solved[dependency.value] = dependency_mapping
+        active_solved[dependency.token] = dependency_mapping
         dependency_mapping.extend(
-            self._resolve_signature(dependency.value, active_solved)
+            self._resolve_signature(
+                dependency.value,
+                active_solved,
+                is_factory=dependency.is_factory,
+            )
         )
         return dependency_mapping
 
@@ -141,9 +145,18 @@ class DependencyResolver:
         check_dunders: bool = False,
         dunders_to_check: Literal["all"] | list[str] = "all",
     ) -> bool:
-        dep_klass: Any = (
-            dependency.value if callable(dependency.value) else dependency.value.__class__
-        )
+        if dependency.is_factory:
+            if dependency.return_type is None or not inspect.isclass(
+                dependency.return_type
+            ):
+                return False
+            dep_klass: Any = dependency.return_type
+        else:
+            dep_klass = (
+                dependency.value
+                if callable(dependency.value)
+                else dependency.value.__class__
+            )
 
         type_attributes = remove_private_and_protected_items(
             get_type_hints(type_), type_
@@ -216,9 +229,12 @@ class DependencyResolver:
         self,
         type_: type[Any] | Callable[..., Any],
         solved_types: SolvedTypesCache,
+        *,
+        is_factory: bool = False,
     ) -> DependencyMapping:
         parameters = self._get_callable_parameters(type_)
         is_klass = inspect.isclass(type_)
+        require_default = is_klass or is_factory
         response: DependencyMapping = []
 
         for parameter in parameters.values():
@@ -227,7 +243,7 @@ class DependencyResolver:
 
             if not self._is_dependency_parameter(parameter):
                 default_value = self._handle_common_parameter(
-                    parameter, is_klass=is_klass
+                    parameter, require_default=require_default
                 )
                 if default_value is not None:
                     response.append((default_value, [], False))
@@ -266,14 +282,14 @@ class DependencyResolver:
     def _handle_common_parameter(
         self,
         parameter: inspect.Parameter,
-        is_klass: bool,
+        require_default: bool,
     ) -> IDependency | None:
         default_value = parameter.default
 
-        if default_value is inspect.Parameter.empty and is_klass:
+        if default_value is inspect.Parameter.empty and require_default:
             raise MissingDefaultValueException(parameter.name)
 
-        if not is_klass and default_value is inspect.Parameter.empty:
+        if not require_default and default_value is inspect.Parameter.empty:
             return None
 
         return Dependency(value=default_value, token=f"{parameter.name}")
