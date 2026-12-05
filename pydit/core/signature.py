@@ -1,5 +1,7 @@
+from functools import reduce
 import inspect
-from types import CodeType, NoneType
+from operator import or_
+from types import CodeType, GenericAlias, NoneType, UnionType
 from typing import (
     Any,
     Callable,
@@ -198,6 +200,56 @@ def _hints_from_signature(sig: inspect.Signature) -> dict[str, Any]:
     return hints
 
 
+def _resolve_nested_forward_refs(
+    annotation: Any, globalns: dict[str, Any]
+) -> Any:
+    """Resolve string and ForwardRef nodes nested inside PEP 585 generics."""
+    if get_origin(annotation) is Literal:
+        return annotation
+    if isinstance(annotation, str):
+        evaluated = eval(annotation, globalns)
+        return (
+            _resolve_nested_forward_refs(evaluated, globalns)
+            if evaluated is not annotation and _has_unresolved_annotation(evaluated)
+            else evaluated
+        )
+    if isinstance(annotation, ForwardRef):
+        evaluated = eval(annotation.__forward_arg__, globalns)
+        return (
+            _resolve_nested_forward_refs(evaluated, globalns)
+            if _has_unresolved_annotation(evaluated)
+            else evaluated
+        )
+    if isinstance(annotation, list):
+        return [
+            _resolve_nested_forward_refs(item, globalns)
+            for item in cast(list[Any], annotation)
+        ]
+    if isinstance(annotation, GenericAlias):
+        resolved_args = tuple(
+            _resolve_nested_forward_refs(arg, globalns)
+            for arg in annotation.__args__
+        )
+        if any(
+            resolved is not orig
+            for resolved, orig in zip(resolved_args, annotation.__args__)
+        ):
+            return GenericAlias(annotation.__origin__, resolved_args)
+        return annotation
+    if isinstance(annotation, UnionType):
+        resolved_args = tuple(
+            _resolve_nested_forward_refs(arg, globalns)
+            for arg in annotation.__args__
+        )
+        if any(
+            resolved is not orig
+            for resolved, orig in zip(resolved_args, annotation.__args__)
+        ):
+            return reduce(or_, resolved_args)
+        return annotation
+    return annotation
+
+
 def get_hints_fast(func: Callable[..., Any]) -> dict[str, Any]:
     """Return resolved annotations without get_type_hints overhead on fast path."""
     explicit_sig: inspect.Signature | None = getattr(func, "__signature__", None)
@@ -211,7 +263,14 @@ def get_hints_fast(func: Callable[..., Any]) -> dict[str, Any]:
     if not annotations:
         return {}
     if any(_has_unresolved_annotation(val) for val in annotations.values()):
-        return get_type_hints(target, include_extras=True)
+        resolved = get_type_hints(target, include_extras=True)
+        if any(_has_unresolved_annotation(val) for val in resolved.values()):
+            globalns: dict[str, Any] = getattr(target, "__globals__", {})
+            return {
+                key: _resolve_nested_forward_refs(val, globalns)
+                for key, val in resolved.items()
+            }
+        return resolved
     return annotations
 
 

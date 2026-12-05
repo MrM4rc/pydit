@@ -1,11 +1,13 @@
 from abc import abstractmethod
 from functools import partial, wraps
 import inspect
+from types import GenericAlias
 from typing import Annotated, Any, Callable, Literal, Optional, Protocol, Union
 import unittest
 
 from pydit.core.resolver import _is_staticmethod
 from pydit.core.signature import (
+    _resolve_nested_forward_refs,
     are_method_signatures_compatible,
     extract_method_signature,
     get_hints_fast,
@@ -273,6 +275,21 @@ class SignatureCompatibilityTest(unittest.TestCase):
 
         self.assertTrue(are_method_signatures_compatible(Proto.save, MatchingDep.save))
         self.assertFalse(are_method_signatures_compatible(Proto.save, MismatchDep.save))
+
+    def test_resolve_nested_pep585_forward_refs(self):
+        flat_alias = GenericAlias(list, ("ForwardRefModel",))
+        nested_alias = GenericAlias(
+            dict, (str, GenericAlias(list, ("ForwardRefModel",)))
+        )
+
+        self.assertEqual(
+            _resolve_nested_forward_refs(flat_alias, globals()),
+            list[ForwardRefModel],
+        )
+        self.assertEqual(
+            _resolve_nested_forward_refs(nested_alias, globals()),
+            dict[str, list[ForwardRefModel]],
+        )
 
     def test_decorated_methods_with_functools_wraps(self):
         class Proto(Protocol):
