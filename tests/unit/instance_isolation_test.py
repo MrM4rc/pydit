@@ -490,3 +490,53 @@ class InstanceIsolationTest(unittest.TestCase):
             after_clear = container.get_value(Root, singleton=True)
             self.assertIsNot(after_clear, rebuilt)
             self.assertEqual(spy_resolve_dep.call_count, cold_calls * 3)
+
+    def test_should_short_circuit_singleton_for_none_factory_protocol_token_and_scalar(self):
+        from unittest.mock import patch
+
+        class GreeterProto(Protocol):
+            def greet(self) -> str:
+                pass
+
+        class GreeterImpl:
+            def __init__(self) -> None:
+                self.id = uuid4()
+
+            def greet(self) -> str:
+                return "hi"
+
+        factory_calls = 0
+
+        def make_none() -> None:
+            nonlocal factory_calls
+            factory_calls += 1
+            return None
+
+        container = PyDit()
+        container.add_factory(make_none, token="none_factory")
+        container.add_dependency(GreeterImpl)
+        container.add_dependency({"env": "prod"}, token="cfg")
+
+        with patch.object(
+            container._dep_resolver,
+            "resolve_dependency",
+            wraps=container._dep_resolver.resolve_dependency,
+        ) as spy_resolve_dep:
+            # 1. Factory returning None must cache None and avoid re-calling factory.
+            self.assertIsNone(container.get_value(token="none_factory", singleton=True))
+            self.assertIsNone(container.get_value(token="none_factory", singleton=True))
+            self.assertEqual(factory_calls, 1)
+            self.assertEqual(spy_resolve_dep.call_count, 1)
+
+            # 2. Protocol lookup must also short-circuit after first singleton build.
+            greeter_a = container.get_value(GreeterProto, singleton=True)
+            greeter_b = container.get_value(GreeterProto, singleton=True)
+            self.assertIs(greeter_a, greeter_b)
+            self.assertEqual(spy_resolve_dep.call_count, 2)
+
+            # 3. Token lookup and non-callable cached values short-circuit cleanly.
+            cfg_a = container.get_value(token="cfg", singleton=True)
+            cfg_b = container.get_value(token="cfg", singleton=True)
+            self.assertEqual(cfg_a, {"env": "prod"})
+            self.assertIs(cfg_a, cfg_b)
+            self.assertEqual(spy_resolve_dep.call_count, 3)

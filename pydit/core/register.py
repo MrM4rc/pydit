@@ -1,10 +1,14 @@
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
-import threading
+from collections.abc import Iterable
+import inspect
 from typing import Any, Callable, TypeVar, overload
 
 from pydit.core import PyDit
-from pydit.core.metadata import InjectableMetadata, attach_metadata, normalize_tags
+from pydit.core.metadata import (
+    InjectableMetadata,
+    attach_metadata,
+    is_default_registration_suppressed,
+    normalize_tags,
+)
 
 
 default_container = PyDit()
@@ -12,24 +16,25 @@ default_container = PyDit()
 T = TypeVar("T")
 F = TypeVar("F", bound=Callable[..., Any])
 _MISSING: Any = object()
-_scan_state = threading.local()
 
 
-def _is_default_registration_suppressed() -> bool:
-    return getattr(_scan_state, "depth", 0) > 0
-
-
-@contextmanager
-def _suppress_default_registration() -> Iterator[None]:
-    current_depth = getattr(_scan_state, "depth", 0)
-    _scan_state.depth = current_depth + 1
+def _detect_owner_module(target: Any) -> str | None:
+    if inspect.isclass(target) or inspect.isfunction(target) or inspect.ismethod(target):
+        return None
+    frame = inspect.currentframe()
     try:
-        yield
+        current = frame.f_back if frame is not None else None
+        while current is not None:
+            module_name = current.f_globals.get("__name__")
+            if isinstance(module_name, str) and module_name not in (
+                "pydit.core.register",
+                "pydit.core.metadata",
+            ):
+                return module_name
+            current = current.f_back
+        return None
     finally:
-        _scan_state.depth = current_depth
-
-
-setattr(default_container, "_scan_context_factory", _suppress_default_registration)
+        del frame
 
 
 def _apply_injectable_registration(
@@ -43,10 +48,11 @@ def _apply_injectable_registration(
         token=token,
         is_factory=is_factory,
         tags=normalize_tags(tags),
+        owner_module=_detect_owner_module(target),
     )
     attach_metadata(target, metadata)
 
-    if _is_default_registration_suppressed():
+    if is_default_registration_suppressed():
         return
 
     if is_factory:

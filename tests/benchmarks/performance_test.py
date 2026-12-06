@@ -362,7 +362,7 @@ class RepoImpl_{idx}:
             workspace.write_module(
                 f"noisy_app.services.svc_{idx}",
                 f"""
-from pydit import FunctionInject, injectable
+from pydit import injectable
 from noisy_app.domain.model_{idx} import DEFAULT_TIMEOUT_{idx}
 from noisy_app.infra.repo_{idx} import PlainMapper_{idx}
 

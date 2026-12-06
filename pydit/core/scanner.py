@@ -1,6 +1,7 @@
 from collections.abc import Iterable, Iterator, Sequence
 import fnmatch
 import importlib
+import inspect
 import pkgutil
 from types import ModuleType
 from typing import Any
@@ -9,7 +10,7 @@ from pydit.core.metadata import InjectableMetadata, get_metadata, normalize_tags
 from pydit.exceptions.scan_error import ScanImportException
 
 
-def _normalize_exclude(exclude: Iterable[str] | None) -> tuple[str, ...]:
+def _normalize_exclude(exclude: Iterable[str] | str | None) -> tuple[str, ...]:
     if exclude is None:
         return ()
     if isinstance(exclude, str):
@@ -53,17 +54,21 @@ def _iter_package_modules(
     exclude_patterns: tuple[str, ...],
     visited_modules: set[str],
 ) -> Iterator[ModuleType]:
-    if root_module.__name__ not in visited_modules:
-        visited_modules.add(root_module.__name__)
-        yield root_module
+    if root_module.__name__ in visited_modules:
+        return
+
+    visited_modules.add(root_module.__name__)
+    yield root_module
 
     package_path = getattr(root_module, "__path__", None)
     if package_path is None:
         return
 
-    for module_info in pkgutil.iter_modules(
-        package_path, prefix=f"{root_module.__name__}."
-    ):
+    discovered_modules = sorted(
+        pkgutil.iter_modules(package_path, prefix=f"{root_module.__name__}."),
+        key=lambda info: info.name,
+    )
+    for module_info in discovered_modules:
         if _is_excluded(module_info.name, exclude_patterns):
             continue
         if module_info.name in visited_modules:
@@ -83,6 +88,17 @@ def _matches_tags(
     return bool(meta.tags & requested_tags)
 
 
+def _is_module_owned_target(
+    obj: Any, meta: InjectableMetadata, module_name: str
+) -> bool:
+    if meta.owner_module is not None:
+        return meta.owner_module == module_name
+    obj_module = getattr(obj, "__module__", None)
+    if inspect.isclass(obj) or inspect.isfunction(obj) or inspect.ismethod(obj):
+        return obj_module == module_name
+    return obj_module in (None, module_name)
+
+
 def _collect_module_targets(
     module: ModuleType,
     requested_tags: frozenset[str] | None,
@@ -94,8 +110,7 @@ def _collect_module_targets(
         meta = get_metadata(obj)
         if meta is None:
             continue
-        # Only register symbols owned by this module to avoid re-export duplicates.
-        if getattr(obj, "__module__", None) != module.__name__:
+        if not _is_module_owned_target(obj, meta, module.__name__):
             continue
 
         obj_id = id(obj)
@@ -112,7 +127,7 @@ def _collect_module_targets(
 def scan_packages(
     targets: Sequence[str | ModuleType],
     *,
-    exclude: Iterable[str] | None = None,
+    exclude: Iterable[str] | str | None = None,
     tags: Iterable[str] | str | None = None,
 ) -> list[tuple[Any, InjectableMetadata]]:
     """Walk target packages/modules and return matching injectable targets with metadata."""

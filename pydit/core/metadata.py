@@ -1,9 +1,12 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import threading
 from typing import Any
 
 
 PYDIT_METADATA_ATTR = "__pydit_injectable__"
+_scan_state = threading.local()
 
 
 @dataclass(frozen=True)
@@ -13,6 +16,23 @@ class InjectableMetadata:
     token: str | None = None
     is_factory: bool = False
     tags: frozenset[str] = field(default_factory=frozenset)
+    owner_module: str | None = None
+
+
+def is_default_registration_suppressed() -> bool:
+    """Return True while the current thread is executing PyDit.scan()."""
+    return getattr(_scan_state, "depth", 0) > 0
+
+
+@contextmanager
+def suppress_default_registration() -> Iterator[None]:
+    """Temporarily suppress implicit registration into default_container during scan()."""
+    current_depth = getattr(_scan_state, "depth", 0)
+    _scan_state.depth = current_depth + 1
+    try:
+        yield
+    finally:
+        _scan_state.depth = current_depth
 
 
 def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
@@ -20,8 +40,8 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
     if tags is None:
         return frozenset()
     if isinstance(tags, str):
-        return frozenset((tags,))
-    return frozenset(tags)
+        return frozenset((tags,)) if tags else frozenset()
+    return frozenset(tag for tag in tags if tag)
 
 
 def attach_metadata(target: Any, metadata: InjectableMetadata) -> None:

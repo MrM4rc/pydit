@@ -408,3 +408,192 @@ class ApiImpl:
 
         self.assertIsInstance(default_container.get_value(token="standalone_cls"), Standalone)
         self.assertEqual(default_container.get_value(token="standalone_fn"), {"ok": True})
+
+    def test_isolated_container_scan_does_not_pollute_default_container(self) -> None:
+        self.workspace.write_module("fresh_iso_pkg", "", is_package=True)
+        self.workspace.write_module(
+            "fresh_iso_pkg.deps",
+            """
+from pydit import injectable, injectable_factory
+
+@injectable(token="iso_prod", tags=["prod"])
+class ProdDep:
+    pass
+
+@injectable(token="iso_dev", tags=["dev"])
+class DevDep:
+    pass
+
+@injectable_factory(token="iso_fac")
+def make_item() -> dict[str, str]:
+    return {"item": "ok"}
+""",
+        )
+
+        isolated = PyDit()
+        registered = isolated.scan("fresh_iso_pkg", tags=["prod"])
+
+        self.assertEqual(len(registered), 2)
+        self.assertEqual(type(isolated.get_value(token="iso_prod")).__name__, "ProdDep")
+        self.assertEqual(isolated.get_value(token="iso_fac"), {"item": "ok"})
+        with self.assertRaises(PyDitDependencyNotFoundException):
+            isolated.get_value(token="iso_dev")
+
+        # default_container must remain completely untouched by isolated container scans.
+        for token in ("iso_prod", "iso_dev", "iso_fac"):
+            with self.assertRaises(PyDitDependencyNotFoundException):
+                default_container.get_value(token=token)
+
+    def test_scan_handles_empty_tags_list_and_empty_tag_strings(self) -> None:
+        self.workspace.write_module(
+            "empty_tags_mod",
+            """
+from pydit import injectable
+
+@injectable(token="untagged")
+class UntaggedService:
+    pass
+
+@injectable(token="empty_str_tag", tags="")
+class EmptyStrTagService:
+    pass
+
+@injectable(token="empty_list_tag", tags=["", ""])
+class EmptyListTagService:
+    pass
+
+@injectable(token="prod_only", tags=["prod"])
+class ProdOnlyService:
+    pass
+""",
+        )
+
+        container = PyDit()
+        registered = container.scan("empty_tags_mod", tags=[])
+
+        tokens = {dep.token for dep in registered}
+        self.assertEqual(tokens, {"untagged", "empty_str_tag", "empty_list_tag"})
+        with self.assertRaises(PyDitDependencyNotFoundException):
+            container.get_value(token="prod_only")
+
+    def test_scan_exclude_single_string_and_root_package_exclusion(self) -> None:
+        self.workspace.write_module("root_excl_pkg", "", is_package=True)
+        self.workspace.write_module(
+            "root_excl_pkg.keep",
+            """
+from pydit import injectable
+
+@injectable(token="kept")
+class Kept:
+    pass
+""",
+        )
+        self.workspace.write_module(
+            "root_excl_pkg.skip_me",
+            "raise RuntimeError('should not be imported when excluded as str')\n",
+        )
+
+        container = PyDit()
+        registered = container.scan("root_excl_pkg", exclude="root_excl_pkg.skip*")
+        self.assertEqual([dep.token for dep in registered], ["kept"])
+
+        root_excluded_container = PyDit()
+        self.assertEqual(
+            root_excluded_container.scan("root_excl_pkg", exclude="root_excl_pkg"),
+            [],
+        )
+
+    def test_scan_deduplicates_duplicate_targets_and_supports_namespace_packages(self) -> None:
+        # PEP 420 namespace package: directory without __init__.py
+        ns_dir = self.workspace.root / "ns_pkg_demo"
+        ns_dir.mkdir(parents=True, exist_ok=True)
+        self.workspace._root_packages.add("ns_pkg_demo")
+        self.workspace.write_module(
+            "ns_pkg_demo.service",
+            """
+from pydit import injectable
+
+@injectable(token="ns_svc")
+class NsService:
+    value = 42
+""",
+        )
+
+        container = PyDit()
+        registered = container.scan("ns_pkg_demo", "ns_pkg_demo")
+
+        self.assertEqual(len(registered), 1)
+        self.assertEqual(container.get_value(token="ns_svc").value, 42)
+
+    def test_scan_discovers_functools_partial_and_callable_instance_factories(self) -> None:
+        self.workspace.write_module(
+            "callable_base_pkg",
+            """
+class ConfigurableFactory:
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+    def __call__(self) -> str:
+        return f"{self.prefix}:ready"
+""",
+        )
+        self.workspace.write_module(
+            "partial_pkg",
+            """
+from functools import partial
+from pydit import injectable_factory
+from callable_base_pkg import ConfigurableFactory
+
+def build_dsn(host: str, port: int) -> str:
+    return f"{host}:{port}"
+
+make_pg_dsn = injectable_factory(
+    partial(build_dsn, "db.internal", 5432),
+    token="pg_dsn",
+)
+make_worker_status = injectable_factory(
+    ConfigurableFactory("worker"),
+    token="worker_status",
+)
+""",
+        )
+        self.workspace.write_module(
+            "consumer_pkg",
+            """
+from partial_pkg import make_pg_dsn, make_worker_status
+""",
+        )
+
+        container = PyDit()
+        registered = container.scan("partial_pkg")
+
+        self.assertEqual({dep.token for dep in registered}, {"pg_dsn", "worker_status"})
+        self.assertEqual(container.get_value(token="pg_dsn"), "db.internal:5432")
+        self.assertEqual(container.get_value(token="worker_status"), "worker:ready")
+
+        # Re-exporting those factories in another package must NOT register them there.
+        consumer_container = PyDit()
+        self.assertEqual(consumer_container.scan("consumer_pkg"), [])
+
+    def test_rescan_invalidates_cached_singletons(self) -> None:
+        self.workspace.write_module(
+            "rescan_pkg",
+            """
+from uuid import uuid4
+from pydit import injectable
+
+@injectable(token="rescan_svc")
+class RescanService:
+    def __init__(self) -> None:
+        self.id = uuid4()
+""",
+        )
+
+        container = PyDit()
+        container.scan("rescan_pkg")
+        first = container.get_value(token="rescan_svc", singleton=True)
+        self.assertIs(container.get_value(token="rescan_svc", singleton=True), first)
+
+        container.scan("rescan_pkg")
+        second = container.get_value(token="rescan_svc", singleton=True)
+        self.assertIsNot(first, second)

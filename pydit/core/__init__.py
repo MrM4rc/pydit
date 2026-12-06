@@ -1,11 +1,11 @@
 from collections.abc import Iterable, Sequence
-from contextlib import AbstractContextManager, nullcontext
 import functools
 import inspect
 import threading
 from types import ModuleType
 from typing import Any, Callable, Protocol, TypeVar, cast, get_type_hints, overload
 
+from pydit.core.metadata import suppress_default_registration
 from pydit.core.registry import DependencyRegistry
 from pydit.core.resolver import DependencyMapping, DependencyResolver
 from pydit.core.scanner import scan_packages
@@ -125,9 +125,6 @@ class PyDit:
         self._dep_resolver = DependencyResolver(self._registry, logger=logger)
         self._singleton_instances: dict[Any, Any] = {}
         self._singleton_lock = threading.RLock()
-        self._scan_context_factory: (
-            Callable[[], AbstractContextManager[None]] | None
-        ) = None
 
     def disable_logging(self) -> None:
         """Disable logging for this container instance only."""
@@ -171,18 +168,13 @@ class PyDit:
     def scan(
         self,
         *packages: str | ModuleType,
-        exclude: Iterable[str] | None = None,
+        exclude: Iterable[str] | str | None = None,
         tags: Iterable[str] | str | None = None,
     ) -> list[IDependency]:
         """Discover and register @injectable and @injectable_factory targets from packages."""
-        context = (
-            self._scan_context_factory()
-            if self._scan_context_factory is not None
-            else nullcontext()
-        )
         registered: list[IDependency] = []
 
-        with context:
+        with suppress_default_registration():
             discovered = scan_packages(packages, exclude=exclude, tags=tags)
             for target, meta in discovered:
                 if meta.is_factory:
@@ -316,8 +308,11 @@ class PyDit:
                 resolver_response = self._dep_resolver.resolve_dependency(
                     dependency, singleton=True
                 )
-                return self._resolve_non_cached(
-                    dependency, resolver_response, True, singleton_key
+                return cast(
+                    R,
+                    self._resolve_non_cached(
+                        dependency, resolver_response, True, singleton_key
+                    ),
                 )
 
         resolver_response = self._dep_resolver.resolve(
@@ -325,8 +320,11 @@ class PyDit:
         )
         dependency = resolver_response[0][0]
         singleton_key = self._get_singleton_key(dependency)
-        return self._resolve_non_cached(
-            dependency, resolver_response, False, singleton_key
+        return cast(
+            R,
+            self._resolve_non_cached(
+                dependency, resolver_response, False, singleton_key
+            ),
         )
 
     def _resolve_non_cached(
@@ -335,14 +333,14 @@ class PyDit:
         resolver_response: DependencyMapping,
         singleton: bool,
         singleton_key: Any,
-    ) -> R:
+    ) -> Any:
         if not callable(dependency.value):
-            result = cast(R, dependency.value)
+            result = dependency.value
             if singleton:
                 self._singleton_instances[singleton_key] = result
             return result
 
-        return cast(R, self._instantiate_type(resolver_response)[0])
+        return self._instantiate_type(resolver_response)[0]
 
     def _instantiate_type(
         self,
