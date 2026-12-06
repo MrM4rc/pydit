@@ -47,6 +47,10 @@ include = ["./pydit"]
 reportAny = false
 reportUninitializedInstanceVariable = false
 
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests/unit"]
+
 [[tool.poetry.packages]]
 
 include = "pydit"

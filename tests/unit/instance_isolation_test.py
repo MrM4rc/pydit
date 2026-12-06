@@ -444,3 +444,99 @@ class InstanceIsolationTest(unittest.TestCase):
         self.assertIs(getattr(consumer.shared, "_pydit_value"), shared_direct)
         self.assertIsNot(getattr(consumer.transient, "_pydit_value"), shared_direct)
         self.assertNotEqual(consumer.transient.id, consumer.shared.id)
+
+    def test_should_short_circuit_cached_singleton_without_rewalking_graph(self):
+        from unittest.mock import patch
+
+        class Leaf:
+            def __init__(self):
+                self.id = uuid4()
+
+        class Root:
+            def __init__(self, leaf: Leaf = FunctionInject()):
+                self.leaf = leaf
+                self.id = uuid4()
+
+        container = PyDit()
+        container.add_dependency(Leaf)
+        container.add_dependency(Root)
+
+        with patch.object(
+            container._dep_resolver,
+            "resolve_dependency",
+            wraps=container._dep_resolver.resolve_dependency,
+        ) as spy_resolve_dep:
+            first = container.get_value(Root, singleton=True)
+            cold_calls = spy_resolve_dep.call_count
+            self.assertEqual(cold_calls, 2)  # Root + Leaf
+
+            second = container.get_value(Root, singleton=True)
+            third = container.get_value(Root, singleton=True)
+
+            self.assertIs(first, second)
+            self.assertIs(second, third)
+            # Cached hits must not re-walk the dependency graph.
+            self.assertEqual(spy_resolve_dep.call_count, cold_calls)
+
+            # Re-registering or clearing must invalidate the cached singleton and re-resolve.
+            container.add_dependency(Root)
+            rebuilt = container.get_value(Root, singleton=True)
+            self.assertIsNot(rebuilt, first)
+            self.assertEqual(spy_resolve_dep.call_count, cold_calls * 2)
+
+            container.clear()
+            container.add_dependency(Leaf)
+            container.add_dependency(Root)
+            after_clear = container.get_value(Root, singleton=True)
+            self.assertIsNot(after_clear, rebuilt)
+            self.assertEqual(spy_resolve_dep.call_count, cold_calls * 3)
+
+    def test_should_short_circuit_singleton_for_none_factory_protocol_token_and_scalar(self):
+        from unittest.mock import patch
+
+        class GreeterProto(Protocol):
+            def greet(self) -> str:
+                pass
+
+        class GreeterImpl:
+            def __init__(self) -> None:
+                self.id = uuid4()
+
+            def greet(self) -> str:
+                return "hi"
+
+        factory_calls = 0
+
+        def make_none() -> None:
+            nonlocal factory_calls
+            factory_calls += 1
+            return None
+
+        container = PyDit()
+        container.add_factory(make_none, token="none_factory")
+        container.add_dependency(GreeterImpl)
+        container.add_dependency({"env": "prod"}, token="cfg")
+
+        with patch.object(
+            container._dep_resolver,
+            "resolve_dependency",
+            wraps=container._dep_resolver.resolve_dependency,
+        ) as spy_resolve_dep:
+            # 1. Factory returning None must cache None and avoid re-calling factory.
+            self.assertIsNone(container.get_value(token="none_factory", singleton=True))
+            self.assertIsNone(container.get_value(token="none_factory", singleton=True))
+            self.assertEqual(factory_calls, 1)
+            self.assertEqual(spy_resolve_dep.call_count, 1)
+
+            # 2. Protocol lookup must also short-circuit after first singleton build.
+            greeter_a = container.get_value(GreeterProto, singleton=True)
+            greeter_b = container.get_value(GreeterProto, singleton=True)
+            self.assertIs(greeter_a, greeter_b)
+            self.assertEqual(spy_resolve_dep.call_count, 2)
+
+            # 3. Token lookup and non-callable cached values short-circuit cleanly.
+            cfg_a = container.get_value(token="cfg", singleton=True)
+            cfg_b = container.get_value(token="cfg", singleton=True)
+            self.assertEqual(cfg_a, {"env": "prod"})
+            self.assertIs(cfg_a, cfg_b)
+            self.assertEqual(spy_resolve_dep.call_count, 3)

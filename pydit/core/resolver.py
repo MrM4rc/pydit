@@ -44,6 +44,39 @@ class DependencyResolver:
             logger if logger is not None else get_logger("pydit.core.resolver")
         )
 
+    def lookup(self, type_: Any, token: str | None = None) -> IDependency:
+        """Look up the root dependency matching type_ or token without walking parameters."""
+        start = time()
+        dependency = self._lookup_dependency(type_, token)
+        if dependency is None:
+            raise PyDitDependencyNotFoundException
+
+        elapsed_ms = round((time() - start) * 1000, 2)
+        self.logger.debug(
+            f"Resolved dependency '{dependency.token}' in {elapsed_ms} ms"
+        )
+        return dependency
+
+    def resolve_dependency(
+        self,
+        dependency: IDependency,
+        singleton: bool | None = None,
+        solved_types: SolvedTypesCache | None = None,
+    ) -> DependencyMapping:
+        """Build the parameter dependency graph for an already looked-up dependency."""
+        dependency_mapping: DependencyMapping = []
+        if callable(dependency.value):
+            dependency_mapping = self._get_callable_dependencies(
+                dependency, solved_types
+            )
+
+        is_singleton = (
+            singleton
+            if singleton is not None
+            else self._extract_singleton_from_meta(dependency)
+        )
+        return [(dependency, dependency_mapping, is_singleton)]
+
     def resolve(
         self,
         type_: Any,
@@ -57,28 +90,10 @@ class DependencyResolver:
         Returns:
             List of tuples with (dependency, parameter_mappings, is_singleton).
         """
-        start = time()
-        dependency = self._lookup_dependency(type_, token)
-        if dependency is None:
-            raise PyDitDependencyNotFoundException
-
-        elapsed_ms = round((time() - start) * 1000, 2)
-        self.logger.debug(
-            f"Resolved dependency '{dependency.token}' in {elapsed_ms} ms"
+        dependency = self.lookup(type_, token)
+        return self.resolve_dependency(
+            dependency, singleton=singleton, solved_types=solved_types
         )
-
-        dependency_mapping: DependencyMapping = []
-        if callable(dependency.value):
-            dependency_mapping = self._get_callable_dependencies(
-                dependency, solved_types
-            )
-
-        is_singleton = (
-            singleton
-            if singleton is not None
-            else self._extract_singleton_from_meta(dependency)
-        )
-        return [(dependency, dependency_mapping, is_singleton)]
 
     def _lookup_dependency(
         self, type_: Any, token: str | None

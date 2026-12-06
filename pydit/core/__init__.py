@@ -1,11 +1,14 @@
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 import functools
 import inspect
 import threading
+from types import ModuleType
 from typing import Any, Callable, Protocol, TypeVar, cast, get_type_hints, overload
 
+from pydit.core.metadata import suppress_default_registration
 from pydit.core.registry import DependencyRegistry
 from pydit.core.resolver import DependencyMapping, DependencyResolver
+from pydit.core.scanner import scan_packages
 from pydit.exceptions.circular_factory_dependency import (
     CircularFactoryDependencyException,
 )
@@ -133,25 +136,59 @@ class PyDit:
             self._registry.clear()
             self._singleton_instances.clear()
 
-    def add_dependency(self, value: Any, token: str | None = None) -> None:
-        """Register a dependency and invalidate any previously cached singleton."""
+    def _register_dependency(self, value: Any, token: str | None = None) -> IDependency:
         with self._singleton_lock:
             resolved_token = self._registry.resolve_token(value, token)
             existing = self._registry.get_by_token(resolved_token)
             if existing is not None:
                 self._singleton_instances.pop(self._get_singleton_key(existing), None)
-            self._registry.register(value, token=token)
+            return self._registry.register(value, token=token)
+
+    def _register_factory(
+        self, factory: Callable[..., Any], token: str | None = None
+    ) -> IDependency:
+        with self._singleton_lock:
+            resolved_token = self._registry.resolve_token(factory, token)
+            existing = self._registry.get_by_token(resolved_token)
+            dependency = self._registry.register_factory(factory, token=token)
+            if existing is not None:
+                self._singleton_instances.pop(self._get_singleton_key(existing), None)
+            return dependency
+
+    def add_dependency(self, value: Any, token: str | None = None) -> None:
+        """Register a dependency and invalidate any previously cached singleton."""
+        self._register_dependency(value, token=token)
 
     def add_factory(
         self, factory: Callable[..., Any], token: str | None = None
     ) -> None:
         """Register a factory callable and invalidate any cached singleton."""
-        with self._singleton_lock:
-            resolved_token = self._registry.resolve_token(factory, token)
-            existing = self._registry.get_by_token(resolved_token)
-            self._registry.register_factory(factory, token=token)
-            if existing is not None:
-                self._singleton_instances.pop(self._get_singleton_key(existing), None)
+        self._register_factory(factory, token=token)
+
+    def scan(
+        self,
+        *packages: str | ModuleType,
+        exclude: Iterable[str] | str | None = None,
+        tags: Iterable[str] | str | None = None,
+    ) -> list[IDependency]:
+        """Discover and register @injectable and @injectable_factory targets from packages."""
+        registered: list[IDependency] = []
+
+        with suppress_default_registration():
+            discovered = scan_packages(packages, exclude=exclude, tags=tags)
+            for target, meta in discovered:
+                if meta.is_factory:
+                    dependency = self._register_factory(target, token=meta.token)
+                else:
+                    dependency = self._register_dependency(target, token=meta.token)
+
+                self._dep_resolver.logger.debug(
+                    f"Scanned and registered dependency '{dependency.token}' "
+                    f"(factory={meta.is_factory})."
+                )
+                registered.append(dependency)
+
+        return registered
 
     @overload
     def factory(self, fn: F, *, token: str | None = None) -> F:
@@ -261,22 +298,33 @@ class PyDit:
         singleton: bool = False,
     ) -> R:
         """Resolve and instantiate a dependency from this container."""
+        if singleton:
+            with self._singleton_lock:
+                dependency = self._dep_resolver.lookup(type_, token)
+                singleton_key = self._get_singleton_key(dependency)
+                if singleton_key in self._singleton_instances:
+                    return cast(R, self._singleton_instances[singleton_key])
+
+                resolver_response = self._dep_resolver.resolve_dependency(
+                    dependency, singleton=True
+                )
+                return cast(
+                    R,
+                    self._resolve_non_cached(
+                        dependency, resolver_response, True, singleton_key
+                    ),
+                )
+
         resolver_response = self._dep_resolver.resolve(
-            type_, token, singleton=singleton
+            type_, token, singleton=False
         )
         dependency = resolver_response[0][0]
         singleton_key = self._get_singleton_key(dependency)
-
-        if singleton:
-            with self._singleton_lock:
-                if singleton_key in self._singleton_instances:
-                    return cast(R, self._singleton_instances[singleton_key])
-                return self._resolve_non_cached(
-                    dependency, resolver_response, singleton, singleton_key
-                )
-
-        return self._resolve_non_cached(
-            dependency, resolver_response, singleton, singleton_key
+        return cast(
+            R,
+            self._resolve_non_cached(
+                dependency, resolver_response, False, singleton_key
+            ),
         )
 
     def _resolve_non_cached(
@@ -285,14 +333,14 @@ class PyDit:
         resolver_response: DependencyMapping,
         singleton: bool,
         singleton_key: Any,
-    ) -> R:
+    ) -> Any:
         if not callable(dependency.value):
-            result = cast(R, dependency.value)
+            result = dependency.value
             if singleton:
                 self._singleton_instances[singleton_key] = result
             return result
 
-        return cast(R, self._instantiate_type(resolver_response)[0])
+        return self._instantiate_type(resolver_response)[0]
 
     def _instantiate_type(
         self,
