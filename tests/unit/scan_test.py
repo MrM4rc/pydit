@@ -2,11 +2,17 @@ import importlib
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from typing import Any
 import unittest
 
 from pydit import PyDit, default_container, injectable, injectable_factory
-from pydit.core.metadata import PYDIT_METADATA_ATTR, get_metadata
+from pydit.core.metadata import (
+    PYDIT_METADATA_ATTR,
+    get_metadata,
+    is_default_registration_suppressed,
+    suppress_default_registration,
+)
 from pydit.exceptions.dependency_not_found import PyDitDependencyNotFoundException
 from pydit.exceptions.scan_error import ScanImportException
 
@@ -597,3 +603,76 @@ class RescanService:
         container.scan("rescan_pkg")
         second = container.get_value(token="rescan_svc", singleton=True)
         self.assertIsNot(first, second)
+
+    def test_suppression_recovers_after_scan_import_exception(self) -> None:
+        self.workspace.write_module("failing_sup_pkg", "", is_package=True)
+        self.workspace.write_module("failing_sup_pkg.broken", "1 / 0\n")
+
+        container = PyDit()
+        with self.assertRaises(ScanImportException):
+            container.scan("failing_sup_pkg")
+
+        self.assertFalse(is_default_registration_suppressed())
+
+        @injectable(token="after_failure")
+        class AfterFailureService:
+            pass
+
+        self.assertIsInstance(
+            default_container.get_value(token="after_failure"),
+            AfterFailureService,
+        )
+
+    def test_suppression_supports_nested_calls_and_thread_isolation(self) -> None:
+        self.assertFalse(is_default_registration_suppressed())
+
+        with suppress_default_registration():
+            self.assertTrue(is_default_registration_suppressed())
+            with suppress_default_registration():
+                self.assertTrue(is_default_registration_suppressed())
+            # Outer context must remain active after inner exits.
+            self.assertTrue(is_default_registration_suppressed())
+
+            thread_suppressed: list[bool] = []
+
+            def worker() -> None:
+                thread_suppressed.append(is_default_registration_suppressed())
+
+                @injectable(token="other_thread_svc")
+                class OtherThreadService:
+                    pass
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join()
+
+            self.assertEqual(thread_suppressed, [False])
+            self.assertEqual(
+                type(default_container.get_value(token="other_thread_svc")).__name__,
+                "OtherThreadService",
+            )
+
+        self.assertFalse(is_default_registration_suppressed())
+
+    def test_scan_with_empty_string_tags_registers_only_untagged(self) -> None:
+        self.workspace.write_module(
+            "empty_str_scan_mod",
+            """
+from pydit import injectable
+
+@injectable(token="common_svc")
+class CommonService:
+    pass
+
+@injectable(token="prod_svc", tags=["prod"])
+class ProdService:
+    pass
+""",
+        )
+
+        container = PyDit()
+        registered = container.scan("empty_str_scan_mod", tags="")
+
+        self.assertEqual([dep.token for dep in registered], ["common_svc"])
+        with self.assertRaises(PyDitDependencyNotFoundException):
+            container.get_value(token="prod_svc")

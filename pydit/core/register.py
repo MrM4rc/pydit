@@ -22,6 +22,7 @@ def _detect_owner_module(target: Any) -> str | None:
     if inspect.isclass(target) or inspect.isfunction(target) or inspect.ismethod(target):
         return None
     frame = inspect.currentframe()
+    current = None
     try:
         current = frame.f_back if frame is not None else None
         while current is not None:
@@ -34,7 +35,7 @@ def _detect_owner_module(target: Any) -> str | None:
             current = current.f_back
         return None
     finally:
-        del frame
+        del frame, current
 
 
 def _apply_injectable_registration(
