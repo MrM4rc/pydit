@@ -231,6 +231,39 @@ pydit.add_factory(make_db_client)
 - **Cache de singleton**: Ao resolver uma factory com `singleton=True`, ela é executada uma única vez e a instância retornada fica em cache (invalidado ao re-registrar ou chamar `clear()`).
 - **Dependências circulares**: Ciclos envolvendo factories (ex.: `Factory -> Class -> Factory`) são suportados via placeholders `DependencyProxy`. Acessar atributos/métodos de um proxy circular ainda não resolvido *durante a execução da factory* lança `CircularFactoryDependencyException` — armazene a dependência injetada e acesse-a após a construção concluir.
 
+### Escaneamento de Pacotes e Auto-Descoberta
+
+Marque classes e factories com `@injectable` / `@injectable_factory` e escaneie pacotes explicitamente na inicialização da aplicação:
+
+```python
+from pydit import FunctionInject, PyDit, injectable, injectable_factory
+
+@injectable(token="user_repo", tags=["prod"])
+class PostgresUserRepository(UserRepository):
+  ...
+
+@injectable(token="user_repo", tags=["test"])
+class InMemoryUserRepository(UserRepository):
+  ...
+
+@injectable_factory
+def make_db_client() -> DatabaseClient:
+  return DatabaseClient()
+
+@injectable
+class UserService:
+  def __init__(self, repo: UserRepository = FunctionInject()):
+    self.repo = repo
+
+container = PyDit()
+container.scan("myapp.services", "myapp.repositories", exclude=["*.tests*"], tags=["prod"])
+```
+
+- **Descoberta explícita (opt-in)**: Nada é escaneado implicitamente durante imports; chame `container.scan(*packages, exclude=..., tags=...)` passando nomes de pacotes/módulos ou objetos de módulo já importados.
+- **Perfis aditivos via `tags`**: Quando `tags` é informado, dependências sem tags (como `UserService`) e dependências com ao menos uma tag correspondente são registradas. Com `tags=None`, todos os alvos descobertos são registrados.
+- **Filtros seguros e deduplicação**: Padrões de exclusão (`exclude=["*.tests*"]`) são pulados antes do `import`. Símbolos re-exportados em `__init__.py` ou importados de outros pacotes são deduplicados automaticamente.
+- **Containers isolados e erros claros**: Cada instância `PyDit()` mantém seus próprios registros independentes, e falhas de importação lançam `ScanImportException` com o módulo exato e a exceção original encadeada.
+
 ## Features:
 
 - [x] Injetar valores baseado na assinatura de tipos
@@ -238,6 +271,7 @@ pydit.add_factory(make_db_client)
 - [x] Injetar valores via tokens
 - [x] Resolve dependencias do tipo função, chamando a dependência e injetando seu resultado
 - [x] Funções factory para construção de dependências em tempo de execução
+- [x] Escaneamento explícito de pacotes e auto-descoberta
 - [x] Suporte ao singleton
 - [x] Injetar valores em funções ou construtores de classe `__init__` baseado na assinatura de argumentos
 - [ ] Adicionar suporte à kwargs quando injetando valores em funções
