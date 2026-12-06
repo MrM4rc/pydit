@@ -261,10 +261,10 @@ container = PyDit()
 container.scan("myapp.services", "myapp.repositories", exclude=["*.tests*"], tags=["prod"])
 ```
 
-- **Explicit opt-in discovery**: Nothing is scanned implicitly on import; call `container.scan(*packages, exclude=..., tags=...)` with package/module names or imported module objects.
+- **Explicit opt-in discovery**: Nothing is scanned implicitly on import; call `container.scan(*packages, exclude=..., tags=...)` with package/module names or imported module objects. It returns `list[IDependency]` with all dependencies registered during the scan.
 - **Additive tag profiles**: When `tags` is provided, untagged dependencies (such as `UserService`) and dependencies matching at least one requested tag are registered. When `tags=None`, all discovered targets are registered.
 - **Safe filtering & deduplication**: Excluded glob patterns (`exclude=["*.tests*"]`) are skipped before importing. Re-exported symbols across `__init__.py` or cross-package imports are deduplicated automatically.
-- **Isolated containers & clear errors**: Each `PyDit()` container maintains its own independent registrations, and failed imports raise `ScanImportException` with the failing module name and underlying cause.
+- **Isolated containers & clear errors**: Each `PyDit()` container maintains its own independent registrations, and failed imports raise `ScanImportException` (`from pydit.exceptions.scan_error import ScanImportException`) with the failing module name and underlying cause.
 
 ## Features:
 
