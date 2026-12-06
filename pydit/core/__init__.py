@@ -306,22 +306,27 @@ class PyDit:
         singleton: bool = False,
     ) -> R:
         """Resolve and instantiate a dependency from this container."""
+        if singleton:
+            with self._singleton_lock:
+                dependency = self._dep_resolver.lookup(type_, token)
+                singleton_key = self._get_singleton_key(dependency)
+                if singleton_key in self._singleton_instances:
+                    return cast(R, self._singleton_instances[singleton_key])
+
+                resolver_response = self._dep_resolver.resolve_dependency(
+                    dependency, singleton=True
+                )
+                return self._resolve_non_cached(
+                    dependency, resolver_response, True, singleton_key
+                )
+
         resolver_response = self._dep_resolver.resolve(
-            type_, token, singleton=singleton
+            type_, token, singleton=False
         )
         dependency = resolver_response[0][0]
         singleton_key = self._get_singleton_key(dependency)
-
-        if singleton:
-            with self._singleton_lock:
-                if singleton_key in self._singleton_instances:
-                    return cast(R, self._singleton_instances[singleton_key])
-                return self._resolve_non_cached(
-                    dependency, resolver_response, singleton, singleton_key
-                )
-
         return self._resolve_non_cached(
-            dependency, resolver_response, singleton, singleton_key
+            dependency, resolver_response, False, singleton_key
         )
 
     def _resolve_non_cached(

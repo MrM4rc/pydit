@@ -444,3 +444,49 @@ class InstanceIsolationTest(unittest.TestCase):
         self.assertIs(getattr(consumer.shared, "_pydit_value"), shared_direct)
         self.assertIsNot(getattr(consumer.transient, "_pydit_value"), shared_direct)
         self.assertNotEqual(consumer.transient.id, consumer.shared.id)
+
+    def test_should_short_circuit_cached_singleton_without_rewalking_graph(self):
+        from unittest.mock import patch
+
+        class Leaf:
+            def __init__(self):
+                self.id = uuid4()
+
+        class Root:
+            def __init__(self, leaf: Leaf = FunctionInject()):
+                self.leaf = leaf
+                self.id = uuid4()
+
+        container = PyDit()
+        container.add_dependency(Leaf)
+        container.add_dependency(Root)
+
+        with patch.object(
+            container._dep_resolver,
+            "resolve_dependency",
+            wraps=container._dep_resolver.resolve_dependency,
+        ) as spy_resolve_dep:
+            first = container.get_value(Root, singleton=True)
+            cold_calls = spy_resolve_dep.call_count
+            self.assertEqual(cold_calls, 2)  # Root + Leaf
+
+            second = container.get_value(Root, singleton=True)
+            third = container.get_value(Root, singleton=True)
+
+            self.assertIs(first, second)
+            self.assertIs(second, third)
+            # Cached hits must not re-walk the dependency graph.
+            self.assertEqual(spy_resolve_dep.call_count, cold_calls)
+
+            # Re-registering or clearing must invalidate the cached singleton and re-resolve.
+            container.add_dependency(Root)
+            rebuilt = container.get_value(Root, singleton=True)
+            self.assertIsNot(rebuilt, first)
+            self.assertEqual(spy_resolve_dep.call_count, cold_calls * 2)
+
+            container.clear()
+            container.add_dependency(Leaf)
+            container.add_dependency(Root)
+            after_clear = container.get_value(Root, singleton=True)
+            self.assertIsNot(after_clear, rebuilt)
+            self.assertEqual(spy_resolve_dep.call_count, cold_calls * 3)
