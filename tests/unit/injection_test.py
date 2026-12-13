@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 import asyncio
 import functools
 import inspect
+from pathlib import Path
 from typing import Any, Callable, Protocol, cast
 from typing_extensions import override
 import unittest
@@ -1109,6 +1110,10 @@ class InjectionTest(unittest.TestCase):
         self.assertTrue(inspect.iscoroutine(coro))
         with self.assertRaises(TypeError):
             asyncio.run(coro)
+
+    def test_should_include_pep561_py_typed_marker(self):
+        py_typed = Path(pydit.__file__).parent / "py.typed"
+        self.assertTrue(py_typed.is_file())
 
     def _create_users(self, user_service: Any) -> list[dict[str, Any]]:
         users = [
