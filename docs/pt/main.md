@@ -1,30 +1,83 @@
-# PyDIT (Python Dependency Injection with Typing)
+# PyDIT — Python Dependency Injection with Typing
 
-## Descrição
+[![PyPI version](https://img.shields.io/pypi/v/python-pydit)](https://pypi.org/project/python-pydit/)
+[![Python versions](https://img.shields.io/pypi/pyversions/python-pydit)](https://pypi.org/project/python-pydit/)
+[![CI](https://github.com/MrM4rc/pydit/actions/workflows/.github-ci.yml/badge.svg)](https://github.com/MrM4rc/pydit/actions/workflows/.github-ci.yml)
+[![Typing: Typed](https://img.shields.io/badge/typing-typed%20(PEP%20561)-blue)](https://peps.python.org/pep-0561/)
+[![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen)](https://github.com/MrM4rc/pydit/blob/main/pyproject.toml)
+[![License: BSD-3-Clause](https://img.shields.io/github/license/MrM4rc/pydit)](https://github.com/MrM4rc/pydit/blob/main/LICENSE.txt)
 
-Usando PyDit você poderá fazer uso do princípio da inversão de dependências, usando classes abstratas ou protocolos para criar interfaces.
+## Idiomas
 
-PyDit permite que seu código dependa somente de coisas abstratas, sem conhecer a implementação real.
+[English](../../README.md)
+
+## Por que PyDIT?
+
+**Container de Injeção de Dependências orientado a `typing.Protocol` e zero dependências para Python 3.10+.**
+
+O PyDIT permite que sua lógica de negócio dependa apenas de abstrações (`typing.Protocol` ou `abc.ABC`) em vez de implementações concretas — aplicando o **Princípio da Inversão de Dependências (DIP)** com tipagem limpa e mínimo *boilerplate*:
+
+- **Zero dependências externas**: Apenas biblioteca padrão do Python.
+- **Compatibilidade estrutural em runtime com `Protocol`**: Dependa de interfaces `typing.Protocol` sem obrigar herança explícita nas implementações — além de herança `abc.ABC` e tokens explícitos.
+- **Múltiplos estilos de injeção**: Construtor (`__init__`), propriedades preguiçosas (`@pydit.inject()`) e funções `sync`/`async` (com `kwargs`, parâmetros *keyword-only* `*` e sobrescrita em tempo de chamada).
+- **Factories, singletons e ciclos**: Funções *factory* com construção em runtime, cache de singleton *thread-safe*, containers `PyDit()` isolados e resolução preguiçosa de ciclos via `DependencyProxy`.
+- **Escaneamento explícito de pacotes**: Descubra alvos `@injectable` e `@injectable_factory` na inicialização via `container.scan(...)` com filtros `exclude` e perfis aditivos de `tags`.
 
 ## Instalação
 
-**Usando poetry**
+```bash
+pip install python-pydit
+```
 
-```zsh
+Ou com Poetry:
+
+```bash
 poetry add python-pydit
 ```
 
-**Usando pip**
+> O nome do pacote no PyPI é `python-pydit`; no Python, importe como `pydit`.
 
-```zsh
-pip install python-pydit
+## Quickstart
+
+Dependa de um `Protocol` sem herança e deixe o `PyDit` conectar automaticamente a implementação compatível:
+
+```python
+from typing import Protocol
+from pydit import FunctionInject, PyDit
+
+
+class IUserRepository(Protocol):
+    def create(self, name: str) -> str: ...
+
+
+class InMemoryUserRepository:  # Não exige herança
+    def create(self, name: str) -> str:
+        return f"created:{name}"
+
+
+class UserService:
+    def __init__(self, repo: IUserRepository = FunctionInject()) -> None:
+        self.repo = repo
+
+    def register(self, name: str) -> str:
+        return self.repo.create(name)
+
+
+container = PyDit()
+container.add_dependency(InMemoryUserRepository)
+container.add_dependency(UserService)
+
+service = container.get_value(UserService)
+print(service.register("Alice"))  # created:Alice
 ```
 
 ## Uso
 
-Primeiro, vamos criar a instância do PyDit:
+### Configuração do Container
 
-> app/configs/di.py
+Crie a instância do `PyDit`:
+
+> `app/configs/di.py`
 
 ```python
 from pydit import PyDit
@@ -32,9 +85,9 @@ from pydit import PyDit
 pydit = PyDit()
 ```
 
-Em seguida vamos importar a instância do PyDit e registrar as dependências:
+Em seguida, importe a instância do `PyDit` e registre as dependências:
 
-> app/configs/dependencies.py
+> `app/configs/dependencies.py`
 
 ```python
 from typing import Any
@@ -42,148 +95,157 @@ from app.configs.di import pydit
 from app.adapters.repositories.sqlalchemy.user_repository import SqlalchemyUserRepository
 from app.configs.database import get_db_config
 
-def setup_dependencies():
-  """
-  Isso é apenas uma sugestão, você pode configura-las da maneira que preferir
-  """
 
-  dependencies: list[dict[str, Any]] = [
-    {
-      "dependency": SqlalchemyUserRepository,
-      "token": "sqlalchemy_user_repository"
-    },
-    {
-      "dependency": get_db_config,
-      "token": "database_config",
-    },
-    {
-      "dependency": "HELLO WORLD",
-      "token": "test"
-    }
-  ]
+def setup_dependencies() -> None:
+    """Isto é apenas uma sugestão; configure como preferir."""
+    dependencies: list[dict[str, Any]] = [
+        {
+            "dependency": SqlalchemyUserRepository,
+            "token": "sqlalchemy_user_repository",
+        },
+        {
+            "dependency": get_db_config,
+            "token": "database_config",
+        },
+        {
+            "dependency": "HELLO WORLD",
+            "token": "test",
+        },
+    ]
 
-  for dependency in dependencies:
-    pydit.add_dependency(dependency["dependency"], dependency.get("token"))
+    for dependency in dependencies:
+        pydit.add_dependency(dependency["dependency"], dependency.get("token"))
 ```
 
-**Chame a função para configurar as dependências no seu arquivo principal:**
+Chame `setup_dependencies()` no arquivo principal da aplicação:
 
-> app/main.py
+> `app/main.py`
 
 ```python
-from app.config.di import setup_dependencies()
+from app.configs.dependencies import setup_dependencies
 
 setup_dependencies()
 ```
 
-## Injectando Dependências
+## Injetando Dependências
 
-### Injetando usando python e seu @property decorator
+### Injetando usando `@pydit.inject()` (estilo `@property`)
 
-PyDIT suporta injeção de dependência similar ao funcionamento do @property do python.
+O PyDIT suporta injeção de dependência preguiçosa via descritor similar ao `@property` do Python:
 
-> app/domain/user/services/create.py
+> `app/domain/user/services/create.py`
 
 ```python
-from typing import cast, Any
+from typing import Any, cast
 from app.configs.di import pydit
-# Esta classse pode ser um protocol ou uma class que herda de ABC
-from app.adapters.repositories.interfaces.user_repositgory import IUserRepository
+# Esta classe pode ser um Protocol ou uma classe que herda de ABC
+from app.adapters.repositories.interfaces.user_repository import IUserRepository
+
 
 class CreateUserService:
-  @pydit.inject()
-  def user_repository(self) -> IUserRepository:
-    return cast(IUserRepository, None)
+    @pydit.inject()
+    def user_repository(self) -> IUserRepository:
+        return cast(IUserRepository, None)
 
-  @pydit.inject(token="test")
-  def other_property(self) -> str:
-    return ""
+    @pydit.inject(token="test")
+    def other_property(self) -> str:
+        return ""
 
-  def execute(self, data: dict[str, Any]):
-    self.user_repository.create(data)
+    def execute(self, data: dict[str, Any]) -> None:
+        self.user_repository.create(data)
 
-    # Prints HELLO WORLD
-    print(self.other_property)
+        # Imprime HELLO WORLD
+        print(self.other_property)
 ```
 
-Como podemos ver no exemplo, a classe CreateUserService desconhece a existência da classe `SqlalchemyUserRepository`,<br />
-dependendo somente da intarface `IUserRepository`
+Como podemos ver no exemplo, a classe `CreateUserService` desconhece a existência da classe `SqlalchemyUserRepository`, dependendo somente da interface `IUserRepository`.
 
 ### Injetando dependências por construtor
 
-> app/domain/user/services/create.py
+O PyDIT exige que cada parâmetro do construtor de uma classe tenha um valor padrão (ou `FunctionInject()`) para ser resolvido:
 
-```python
-from pydit import FunctionInject
-from app.adapters.repositories.interfaces.user_repositgory import IUserRepository
-
-class CreateUserService:
-  def __init__(
-    self,
-    user_repository: IUserRepository = FunctionInject(),
-    other_property: str = FunctionInject(token="test")
-  ):
-    self.user_repository = user_repository
-
-  def execute(self, data):
-    self.user_repository.create(data)
-
-    # Prints HELLO WORLD
-    print(other_property)
-```
-
-#### Inject dependencies by function
-
-PyDIT consegue resolver dependências de funções definidas pelo usuário.
-
-> app/domain/user/services/create.py
+> `app/domain/user/services/create.py`
 
 ```python
 from typing import Any
 from pydit import FunctionInject
-from app.adapters.repositories.interfaces.user_repositgory import IUserRepository
+from app.adapters.repositories.interfaces.user_repository import IUserRepository
 
-def create_user(user_data: dict[str, Any], repository: IUserRepository = FunctionInject()):
-  repository.create(user_data)
+
+class CreateUserService:
+    def __init__(
+        self,
+        user_repository: IUserRepository = FunctionInject(),
+        other_property: str = FunctionInject(token="test"),
+    ) -> None:
+        self.user_repository = user_repository
+        self.other_property = other_property
+
+    def execute(self, data: dict[str, Any]) -> None:
+        self.user_repository.create(data)
+
+        # Imprime HELLO WORLD
+        print(self.other_property)
 ```
 
-> app/config/dependencies.py
+### Injetando dependências em funções
+
+O PyDIT consegue resolver dependências de funções síncronas e `async def` definidas pelo usuário:
+
+> `app/domain/user/services/create.py`
+
+```python
+from typing import Any
+from pydit import FunctionInject
+from app.adapters.repositories.interfaces.user_repository import IUserRepository
+
+
+def create_user(
+    user_data: dict[str, Any],
+    repository: IUserRepository = FunctionInject(),
+) -> None:
+    repository.create(user_data)
+```
+
+> `app/configs/dependencies.py`
 
 ```python
 from app.configs.di import pydit
 from app.domain.user.services.create import create_user
 
-def setup_dependencies():
-  pydit.add_dependency(create_user, "create_user")
+
+def setup_dependencies() -> None:
+    pydit.add_dependency(create_user, "create_user")
 ```
 
-> app/routers/v1/user.py
+> `app/routers/v1/user.py`
 
 ```python
 from fastapi import APIRouter
 from app.configs.di import pydit
 from app.domain.user.dto.create import CreateUserDTO
 
-
 router = APIRouter(prefix="/users", tags=["Users"])
 
-@router.post("")
-def create(data: CreateUserDTO):
-  create_service = pydit.get_value(token="create_user")
-  create_service(data.dict())
 
-  return "OK"
+@router.post("")
+def create(data: CreateUserDTO) -> str:
+    create_service = pydit.get_value(token="create_user")
+    create_service(data.dict())
+
+    return "OK"
 ```
 
 Funções injetadas também suportam argumentos nomeados (`kwargs`), parâmetros `FunctionInject()` *keyword-only* (`*`), parâmetros opcionais comuns e sobrescrita em tempo de chamada:
 
 ```python
 def create_user(
-  user_data: dict[str, Any],
-  *,
-  repository: IUserRepository = FunctionInject(),
-):
-  repository.create(user_data)
+    user_data: dict[str, Any],
+    *,
+    repository: IUserRepository = FunctionInject(),
+) -> None:
+    repository.create(user_data)
+
 
 create_service = pydit.get_value(token="create_user")
 create_service(user_data={"name": "Alice"})
@@ -192,28 +254,29 @@ create_service(user_data={"name": "Alice"}, repository=custom_repo)
 
 ### Singleton
 
-Para utilizar o princípio singleton, basta passar o parâmetro singleton como true na função inject
+Para reutilizar uma única instância por container, passe `singleton=True` em `@pydit.inject(...)` ou `FunctionInject(...)`:
 
 ```python
-from typing import cast, Any
+from typing import Any, cast
 from app.configs.di import pydit
-# Esta classse pode ser um protocol ou uma class que herda de ABC
-from app.adapters.repositories.interfaces.user_repositgory import IUserRepository
+# Esta classe pode ser um Protocol ou uma classe que herda de ABC
+from app.adapters.repositories.interfaces.user_repository import IUserRepository
+
 
 class CreateUserService:
-  @pydit.inject(singleton=True)
-  def user_repository(self) -> IUserRepository:
-    return cast(IUserRepository, None)
+    @pydit.inject(singleton=True)
+    def user_repository(self) -> IUserRepository:
+        return cast(IUserRepository, None)
 
-  @pydit.inject(token="test")
-  def other_property(self) -> str:
-    return ""
+    @pydit.inject(token="test")
+    def other_property(self) -> str:
+        return ""
 
-  def execute(self, data: dict[str, Any]):
-    self.user_repository.create(data)
+    def execute(self, data: dict[str, Any]) -> None:
+        self.user_repository.create(data)
 
-    # Prints HELLO WORLD
-    print(self.other_property)
+        # Imprime HELLO WORLD
+        print(self.other_property)
 ```
 
 ### Factories
@@ -225,11 +288,13 @@ from pydit import FunctionInject, PyDit, injectable_factory
 
 pydit = PyDit()
 
+
 def make_db_client(
-  settings: AppSettings = FunctionInject(),
-  logger: LoggerProtocol = FunctionInject(singleton=True),
+    settings: AppSettings = FunctionInject(),
+    logger: LoggerProtocol = FunctionInject(singleton=True),
 ) -> DatabaseClient:
-  return DatabaseClient.from_url(settings.db_url, logger=logger)
+    return DatabaseClient.from_url(settings.db_url, logger=logger)
+
 
 pydit.add_factory(make_db_client)
 # Ou como decorator:
@@ -253,25 +318,35 @@ Marque classes e factories com `@injectable` / `@injectable_factory` e escaneie 
 ```python
 from pydit import FunctionInject, PyDit, injectable, injectable_factory
 
+
 @injectable(token="user_repo", tags=["prod"])
 class PostgresUserRepository(UserRepository):
-  ...
+    ...
+
 
 @injectable(token="user_repo", tags=["test"])
 class InMemoryUserRepository(UserRepository):
-  ...
+    ...
+
 
 @injectable_factory
 def make_db_client() -> DatabaseClient:
-  return DatabaseClient()
+    return DatabaseClient()
+
 
 @injectable
 class UserService:
-  def __init__(self, repo: UserRepository = FunctionInject()):
-    self.repo = repo
+    def __init__(self, repo: UserRepository = FunctionInject()) -> None:
+        self.repo = repo
+
 
 container = PyDit()
-container.scan("myapp.services", "myapp.repositories", exclude=["*.tests*"], tags=["prod"])
+container.scan(
+    "myapp.services",
+    "myapp.repositories",
+    exclude=["*.tests*"],
+    tags=["prod"],
+)
 ```
 
 - **Descoberta explícita (opt-in)**: Nada é escaneado implicitamente durante imports; chame `container.scan(*packages, exclude=..., tags=...)` passando nomes de pacotes/módulos ou objetos de módulo já importados. O método retorna `list[IDependency]` com as dependências registradas na execução.
@@ -279,12 +354,12 @@ container.scan("myapp.services", "myapp.repositories", exclude=["*.tests*"], tag
 - **Filtros seguros e deduplicação**: Padrões de exclusão (`exclude=["*.tests*"]`) são pulados antes do `import`. Símbolos re-exportados em `__init__.py` ou importados de outros pacotes são deduplicados automaticamente.
 - **Containers isolados e erros claros**: Cada instância `PyDit()` mantém seus próprios registros independentes, e falhas de importação lançam `ScanImportException` (`from pydit.exceptions.scan_error import ScanImportException`) com o módulo exato e a exceção original encadeada.
 
-## Features:
+## Features
 
 - [x] Injetar valores baseado na assinatura de tipos
 - [x] Injetar valores baseado na herança de classes
 - [x] Injetar valores via tokens
-- [x] Resolve dependencias do tipo função, chamando a dependência e injetando seu resultado
+- [x] Resolve dependências do tipo função, chamando a dependência e injetando seu resultado
 - [x] Funções factory para construção de dependências em tempo de execução
 - [x] Escaneamento explícito de pacotes e auto-descoberta
 - [x] Suporte ao singleton
@@ -305,4 +380,3 @@ O PyDIT segue o padrão de versionamento `x.y.z`:
 2. Crie uma branch levando exatamente o nome da versão alvo (ex.: `1.0.3`).
 3. Concentre os commits referentes àquele ciclo de entrega nessa branch.
 4. Ao finalizar todas as entregas previstas para a versão, atualize o campo `version` no `pyproject.toml` e abra o Pull Request para a `main`.
-
