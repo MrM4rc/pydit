@@ -115,7 +115,7 @@ How you can see, we're depending on the intarface `IUserRepository`, not the rea
 
 #### Inject dependencies by constuctor
 
-PyDIT needs that each parameter of class/function have default value to be resolved
+PyDIT needs that each parameter of a class constructor have a default value (or `FunctionInject()`) to be resolved
 
 > app/domain/user/services/create.py
 
@@ -179,6 +179,21 @@ def create(data: CreateUserDTO):
   create_service(data.dict())
 
   return "OK"
+```
+
+Injected functions also support keyword arguments, keyword-only (`*`) `FunctionInject()` parameters, regular optional parameters, and call-time overrides:
+
+```python
+def create_user(
+  user_data: dict[str, Any],
+  *,
+  repository: IUserRepository = FunctionInject(),
+):
+  repository.create(user_data)
+
+create_service = pydit.get_value(token="create_user")
+create_service(user_data={"name": "Alice"})
+create_service(user_data={"name": "Alice"}, repository=custom_repo)
 ```
 
 ### Singleton
@@ -280,7 +295,7 @@ container.scan("myapp.services", "myapp.repositories", exclude=["*.tests*"], tag
 - [x] Explicit package scanning and auto-discovery
 - [x] Singleton support
 - [x] Inject values in function calls or class constructor `__init__` based on the arguments' signatures
-- [ ] Add support for kwargs when inject values in functions
+- [x] Add support for kwargs when inject values in functions
 
 ## Versioning & Release Workflow
 

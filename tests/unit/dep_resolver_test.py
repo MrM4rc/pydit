@@ -564,3 +564,46 @@ class ResolverTest(unittest.TestCase):
         self.registry.register(ConcreteService)
         dep = self.resolver.resolve(ServiceProtocol)
         self.assertEqual(dep[0][0].value, ConcreteService)
+
+    def test_should_resolve_only_injected_parameters_for_regular_functions(self):
+        class Repo:
+            pass
+
+        cfg = {"env": "prod"}
+
+        def handler(
+            user_id: int,
+            timeout: int = 30,
+            repo: Repo = FunctionInject(),
+            *,
+            limit: int,
+            retries: int = 2,
+            cfg: dict[str, Any] = FunctionInject(token="cfg"),
+        ) -> None:
+            _ = (user_id, timeout, repo, limit, retries, cfg)
+
+        self.registry.register(Repo)
+        self.registry.register(cfg, token="cfg")
+        self.registry.register(handler, token="handler")
+
+        dep = self.resolver.resolve(handler, token="handler")
+
+        self.assertEqual(
+            dep,
+            [
+                (
+                    Dependency(handler, "handler", singleton=False),
+                    [
+                        (
+                            Dependency(
+                                Repo, get_class_token(Repo), singleton=False
+                            ),
+                            [],
+                            False,
+                        ),
+                        (Dependency(cfg, "cfg", singleton=False), [], False),
+                    ],
+                    False,
+                )
+            ],
+        )

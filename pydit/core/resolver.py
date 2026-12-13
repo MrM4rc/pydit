@@ -3,7 +3,11 @@ from time import time
 from types import MappingProxyType
 from typing import Any, Callable, Literal, cast, get_type_hints
 
-from pydit.core.dependencies import Dependency, EmptyDependency
+from pydit.core.dependencies import (
+    Dependency,
+    EmptyDependency,
+    is_dependency_parameter,
+)
 from pydit.core.registry import DependencyRegistry
 from pydit.core.signature import are_method_signatures_compatible
 from pydit.exceptions.dependency_not_found import PyDitDependencyNotFoundException
@@ -253,14 +257,15 @@ class DependencyResolver:
         response: DependencyMapping = []
 
         for parameter in parameters.values():
-            if str(parameter.kind) in ("VAR_POSITIONAL", "VAR_KEYWORD"):
+            if parameter.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
                 continue
 
-            if not self._is_dependency_parameter(parameter):
-                default_value = self._handle_common_parameter(
-                    parameter, require_default=require_default
-                )
-                if default_value is not None:
+            if not is_dependency_parameter(parameter):
+                if require_default:
+                    default_value = self._handle_common_parameter(parameter)
                     response.append((default_value, [], False))
                 continue
 
@@ -297,24 +302,11 @@ class DependencyResolver:
     def _handle_common_parameter(
         self,
         parameter: inspect.Parameter,
-        require_default: bool,
-    ) -> IDependency | None:
+    ) -> IDependency:
         default_value = parameter.default
-
-        if default_value is inspect.Parameter.empty and require_default:
+        if default_value is inspect.Parameter.empty:
             raise MissingDefaultValueException(parameter.name)
-
-        if not require_default and default_value is inspect.Parameter.empty:
-            return None
-
         return Dependency(value=default_value, token=f"{parameter.name}")
-
-    def _is_dependency_parameter(self, parameter: inspect.Parameter) -> bool:
-        default_value = parameter.default
-        return default_value is not inspect.Parameter.empty and (
-            isinstance(default_value, Dependency)
-            or isinstance(default_value, EmptyDependency)
-        )
 
     def _get_callable_parameters(
         self, type_: type[Any] | Callable[..., Any]
