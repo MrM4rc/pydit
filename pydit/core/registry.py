@@ -1,0 +1,191 @@
+from collections.abc import ValuesView
+import functools
+import inspect
+from typing import Any, Callable, Generic, Protocol, get_type_hints
+
+from pydit.core.dependencies import Dependency
+from pydit.exceptions.invalid_factory import InvalidFactoryException
+from pydit.types.dependency import IDependency
+from pydit.utils.get_class_token import get_class_token
+
+
+_IGNORED_RETURN_TYPES = (object, Protocol, Generic)
+
+
+def _unwrap_partial(factory: Callable[..., Any]) -> Any:
+    """Unwrap nested functools.partial objects to the underlying callable."""
+    target: Any = factory
+    while isinstance(target, functools.partial):
+        target = target.func
+    return target
+
+
+def _is_async_callable(factory: Callable[..., Any]) -> bool:
+    """Return True for coroutine functions, async generators, or async __call__ objects."""
+    target = _unwrap_partial(factory)
+    if inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target):
+        return True
+    if not inspect.isclass(target):
+        call_method = getattr(target, "__call__", None)
+        return inspect.iscoroutinefunction(call_method) or inspect.isasyncgenfunction(
+            call_method
+        )
+    return False
+
+
+def _extract_factory_return_type(factory: Callable[..., Any]) -> Any:
+    """Extract a concrete or abstract return type annotation from a factory."""
+    target = _unwrap_partial(factory)
+
+    if inspect.isfunction(target) or inspect.ismethod(target):
+        hint_target: Any = target
+    elif callable(target) and not inspect.isclass(target):
+        hint_target = target.__call__
+    else:
+        return None
+
+    try:
+        hints = get_type_hints(hint_target)
+    except (TypeError, NameError):
+        return None
+
+    return_type = hints.get("return")
+    if return_type is None or return_type is type(None) or return_type is Any:
+        return None
+
+    return return_type
+
+
+class DependencyRegistry:
+    """Isolated per-container registry for dependency tokens and type hierarchies."""
+
+    def __init__(self) -> None:
+        self._dependencies: dict[str, IDependency] = {}
+        self._subclasses_map: dict[
+            type[Any] | Callable[..., Any], list[IDependency]
+        ] = {}
+
+    def register(self, value: Any, *, token: str | None = None) -> IDependency:
+        """Register a dependency value or class and index its type hierarchy."""
+        resolved_token = self.resolve_token(value, token)
+        dependency = Dependency(value=value, token=resolved_token)
+
+        # Pop before re-inserting so re-registered tokens stay newest in iteration order.
+        if self._dependencies.pop(resolved_token, None) is not None:
+            self._remove_token_from_subclasses_map(resolved_token)
+        self._dependencies[resolved_token] = dependency
+
+        self._register_hierarchy(value, dependency)
+        return dependency
+
+    def register_factory(
+        self, factory: Callable[..., Any], *, token: str | None = None
+    ) -> IDependency:
+        """Register a factory callable and index its return type hierarchy."""
+        if not callable(factory):
+            raise InvalidFactoryException("Factory must be callable.")
+        if _is_async_callable(factory):
+            raise InvalidFactoryException(
+                "Async factory functions are not supported."
+            )
+
+        return_type = _extract_factory_return_type(factory)
+        has_indexable_return = (
+            return_type is not None
+            and inspect.isclass(return_type)
+            and return_type not in _IGNORED_RETURN_TYPES
+        )
+        if token is None and not has_indexable_return:
+            raise InvalidFactoryException(
+                "Factory must declare a class or Protocol return type annotation, "
+                "or be registered with an explicit token."
+            )
+
+        resolved_token = self.resolve_token(factory, token)
+        dependency = Dependency(
+            value=factory,
+            token=resolved_token,
+            is_factory=True,
+            return_type=return_type,
+        )
+
+        # Pop before re-inserting so re-registered tokens stay newest in iteration order.
+        if self._dependencies.pop(resolved_token, None) is not None:
+            self._remove_token_from_subclasses_map(resolved_token)
+        self._dependencies[resolved_token] = dependency
+
+        if has_indexable_return:
+            self._register_factory_hierarchy(return_type, dependency)
+
+        return dependency
+
+    def resolve_token(self, value: Any, token: str | None) -> str:
+        """Resolve a deterministic unique token for a value when none is provided."""
+        if token is not None:
+            return token
+        if inspect.isclass(value):
+            return get_class_token(value)
+        if inspect.isfunction(value) or inspect.ismethod(value):
+            return f"{value.__module__}.{value.__qualname__}"
+        return f"{type(value).__module__}.{type(value).__qualname__}@{id(value)}"
+
+    def get_by_token(self, token: str) -> IDependency | None:
+        """Look up a registered dependency by its exact token."""
+        return self._dependencies.get(token)
+
+    def get_by_subclass(
+        self, type_: type[Any] | Callable[..., Any]
+    ) -> IDependency | None:
+        """Return the latest dependency registered for a base class or function."""
+        entries = self._subclasses_map.get(type_)
+        if not entries:
+            return None
+        return entries[-1]
+
+    def values(self) -> ValuesView[IDependency]:
+        """Return a view of registered dependencies in registration order."""
+        return self._dependencies.values()
+
+    def clear(self) -> None:
+        """Remove all registered dependencies and subclass mappings."""
+        self._dependencies.clear()
+        self._subclasses_map.clear()
+
+    def _register_hierarchy(self, value: Any, dependency: IDependency) -> None:
+        if inspect.isfunction(value) or inspect.ismethod(value):
+            self._append_subclass_entry(value, dependency)
+            return
+
+        is_klass = inspect.isclass(value)
+        if not is_klass and type(value).__module__ == "builtins":
+            return
+
+        klass: type[Any] = value if is_klass else value.__class__
+        for base in klass.__mro__:
+            if base is object:
+                continue
+            self._append_subclass_entry(base, dependency)
+
+    def _register_factory_hierarchy(
+        self, return_type: type[Any], dependency: IDependency
+    ) -> None:
+        for base in return_type.__mro__:
+            if base in _IGNORED_RETURN_TYPES:
+                continue
+            self._append_subclass_entry(base, dependency)
+
+    def _remove_token_from_subclasses_map(self, token: str) -> None:
+        for key, entries in list(self._subclasses_map.items()):
+            filtered = [entry for entry in entries if entry.token != token]
+            if not filtered:
+                del self._subclasses_map[key]
+            else:
+                self._subclasses_map[key] = filtered
+
+    def _append_subclass_entry(
+        self, key: type[Any] | Callable[..., Any], dependency: IDependency
+    ) -> None:
+        entries = self._subclasses_map.setdefault(key, [])
+        filtered = [entry for entry in entries if entry.token != dependency.token]
+        filtered.append(dependency)
+        self._subclasses_map[key] = filtered

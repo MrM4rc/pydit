@@ -1,21 +1,40 @@
 [tool.poetry]
 name = "python-pydit"
-version = "1.0.2"
-description = "A python dependency injection lib"
+version = "1.1.0"
+description = "Zero-dependency, Protocol-driven Dependency Injection container for Python with strict typing support"
 authors = ["Marcelo Almeida (MrM4rc) <marcelorap345@gmail.com>"]
-license = "bsd3"
+license = "BSD-3-Clause"
 readme = "./docs/pypi/main.md"
-keywords = ["Dependency Injection", "Python", "DI", "SOLID"]
+homepage = "https://github.com/MrM4rc/pydit"
+repository = "https://github.com/MrM4rc/pydit"
+documentation = "https://github.com/MrM4rc/pydit#readme"
+keywords = [
+  "dependency-injection",
+  "di",
+  "ioc",
+  "ioc-container",
+  "typing",
+  "protocol",
+  "abc",
+  "solid",
+  "clean-architecture",
+  "dependency-inversion",
+  "async",
+  "python",
+]
 classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: BSD License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
-  "Programming Language :: Python :: 3",
-  "License :: OSI Approved :: BSD License",
-  "Operating System :: OS Independent",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed",
 ]
-repository = "https://github.com/MrM4rc/pydit"
 
 [tool.poetry.dependencies]
 python = "^3.10"
@@ -47,46 +66,52 @@ include = ["./pydit"]
 reportAny = false
 reportUninitializedInstanceVariable = false
 
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests/unit"]
+
 [[tool.poetry.packages]]
 
 include = "pydit"
 
 [project]
-
 name = "python-pydit"
-
-version = "1.0.1"
-
-description = "A python dependency injection lib"
-
+version = "1.1.0"
+description = "Zero-dependency, Protocol-driven Dependency Injection container for Python with strict typing support"
 authors = [{name = "Marcelo Almeida (MrM4rc)", email = "marcelorap345@gmail.com"}]
-
-license = {text = "bsd3"}
-
+license = {text = "BSD-3-Clause"}
 readme = "./docs/pypi/main.md"
-
-keywords = ["Dependency Injection", "Python", "DI", "SOLID"]
-
+keywords = [
+  "dependency-injection",
+  "di",
+  "ioc",
+  "ioc-container",
+  "typing",
+  "protocol",
+  "abc",
+  "solid",
+  "clean-architecture",
+  "dependency-inversion",
+  "async",
+  "python",
+]
 classifiers = [
-
-  "Programming Language :: Python :: 3.10",
-
-  "Programming Language :: Python :: 3.11",
-
-  "Programming Language :: Python :: 3.12",
-
-  "Programming Language :: Python :: 3.13",
-
-  "Programming Language :: Python :: 3",
-
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
   "License :: OSI Approved :: BSD License",
-
   "Operating System :: OS Independent",
-
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed",
 ]
 
-
-
 [project.urls]
-
 Homepage = "https://github.com/MrM4rc/pydit"
+Repository = "https://github.com/MrM4rc/pydit"
+Documentation = "https://github.com/MrM4rc/pydit#readme"
+Issues = "https://github.com/MrM4rc/pydit/issues"
+Changelog = "https://github.com/MrM4rc/pydit/releases"

@@ -18,3 +18,5 @@ class IDependency(Protocol):
     >>> def foo(self) -> MyDepsClass:
     >>>     pass
     """
+    is_factory: bool
+    return_type: Any

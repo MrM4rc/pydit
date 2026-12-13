@@ -1,5 +1,16 @@
 from typing import Any
 
+from pydit.exceptions.circular_factory_dependency import (
+    CircularFactoryDependencyException,
+)
+
+
+class UnresolvedDependency:
+    """Sentinel for a circular DependencyProxy that has not been populated yet."""
+
+    def __init__(self, dependency_name: str) -> None:
+        self.dependency_name = dependency_name
+
 
 class DependencyProxy:
     def __init__(self, value: Any):
@@ -73,11 +84,21 @@ class DependencyProxy:
     def __str__(self) -> str:
         return str(self._get_real_dependency())
 
-    def _get_real_dependency(self) -> Any:
-        value = super().__getattribute__("_pydit_value")
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._get_real_dependency()(*args, **kwargs)
 
-        if callable(value):
-            return value()
+    def _get_real_dependency(self) -> Any:
+        seen: set[int] = {id(self)}
+        value = object.__getattribute__(self, "_pydit_value")
+
+        while isinstance(value, DependencyProxy):
+            if id(value) in seen:
+                raise CircularFactoryDependencyException("<cyclic proxy>")
+            seen.add(id(value))
+            value = object.__getattribute__(value, "_pydit_value")
+
+        if isinstance(value, UnresolvedDependency):
+            raise CircularFactoryDependencyException(value.dependency_name)
 
         return value
 
