@@ -3,8 +3,18 @@ import functools
 import inspect
 import threading
 from types import ModuleType
-from typing import Any, Callable, Protocol, TypeVar, cast, get_type_hints, overload
+from typing import (
+    Any,
+    Callable,
+    NamedTuple,
+    Protocol,
+    TypeVar,
+    cast,
+    get_type_hints,
+    overload,
+)
 
+from pydit.core.dependencies import is_dependency_parameter
 from pydit.core.metadata import suppress_default_registration
 from pydit.core.registry import DependencyRegistry
 from pydit.core.resolver import DependencyMapping, DependencyResolver
@@ -68,16 +78,108 @@ def _unwrap_proxies(
     return new_args, new_kwargs
 
 
+class _InjectedCallSpec(NamedTuple):
+    signature: inspect.Signature
+    bindings: tuple[tuple[str, Any], ...]
+    posonly_names: frozenset[str]
+    var_kw_name: str | None
+
+
+def _get_injected_call_spec(
+    fn: Callable[..., Any], injected_args: Sequence[Any]
+) -> _InjectedCallSpec | None:
+    """Precompute signature metadata and bindings for an injected function."""
+    if not injected_args:
+        return None
+
+    sig = inspect.signature(fn)
+    injected_param_names: list[str] = []
+    posonly_names: set[str] = set()
+    var_kw_name: str | None = None
+
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            var_kw_name = param.name
+            continue
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            continue
+        if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            posonly_names.add(param.name)
+        if is_dependency_parameter(param):
+            injected_param_names.append(param.name)
+
+    bindings = tuple(zip(injected_param_names, injected_args, strict=True))
+    return _InjectedCallSpec(
+        signature=sig,
+        bindings=bindings,
+        posonly_names=frozenset(posonly_names),
+        var_kw_name=var_kw_name,
+    )
+
+
+def _bind_injected_call(
+    spec: _InjectedCallSpec,
+    call_args: tuple[Any, ...],
+    call_kwargs: dict[str, Any],
+) -> tuple[list[Any], dict[str, Any]]:
+    """Bind caller arguments by parameter name and fill missing injected defaults."""
+    has_posonly_var_kw = (
+        spec.var_kw_name is not None
+        and bool(spec.posonly_names)
+        and any(key in spec.posonly_names for key in call_kwargs)
+    )
+    bind_kwargs = (
+        {
+            key: val
+            for key, val in call_kwargs.items()
+            if key not in spec.posonly_names
+        }
+        if has_posonly_var_kw
+        else call_kwargs
+    )
+
+    bound = spec.signature.bind(*call_args, **bind_kwargs)
+    for param_name, injected_value in spec.bindings:
+        if param_name not in bound.arguments:
+            bound.arguments[param_name] = injected_value
+    bound.apply_defaults()
+
+    if has_posonly_var_kw and spec.var_kw_name is not None:
+        existing_var_kw = cast(dict[str, Any], bound.arguments[spec.var_kw_name])
+        bound.arguments[spec.var_kw_name] = {
+            key: val
+            for key, val in call_kwargs.items()
+            if key in spec.posonly_names or key in existing_var_kw
+        }
+
+    return _unwrap_proxies(bound.args, bound.kwargs)
+
+
+def _is_coroutine_callable(fn: Callable[..., Any]) -> bool:
+    """Return True for coroutine functions, partials, or async __call__ objects."""
+    target: Any = fn
+    while isinstance(target, functools.partial):
+        target = target.func
+    if inspect.iscoroutinefunction(target):
+        return True
+    if not inspect.isclass(target):
+        return inspect.iscoroutinefunction(getattr(target, "__call__", None))
+    return False
+
+
 def _wrap_injected_function(
     fn: Callable[..., Any], injected_args: Sequence[Any]
 ) -> Callable[..., Any]:
+    spec = _get_injected_call_spec(fn, injected_args)
+
     def resolve_call_args(
         *call_args: Any, **call_kwargs: Any
     ) -> tuple[list[Any], dict[str, Any]]:
-        merged_args = (*call_args, *injected_args)
-        return _unwrap_proxies(merged_args, call_kwargs)
+        if spec is None:
+            return _unwrap_proxies(call_args, call_kwargs)
+        return _bind_injected_call(spec, call_args, call_kwargs)
 
-    if inspect.iscoroutinefunction(fn):
+    if _is_coroutine_callable(fn):
 
         @functools.wraps(fn)
         async def async_wrapper(*call_args: Any, **call_kwargs: Any) -> Any:

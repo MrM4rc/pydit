@@ -175,6 +175,21 @@ def create(data: CreateUserDTO):
   return "OK"
 ```
 
+Funções injetadas também suportam argumentos nomeados (`kwargs`), parâmetros `FunctionInject()` *keyword-only* (`*`), parâmetros opcionais comuns e sobrescrita em tempo de chamada:
+
+```python
+def create_user(
+  user_data: dict[str, Any],
+  *,
+  repository: IUserRepository = FunctionInject(),
+):
+  repository.create(user_data)
+
+create_service = pydit.get_value(token="create_user")
+create_service(user_data={"name": "Alice"})
+create_service(user_data={"name": "Alice"}, repository=custom_repo)
+```
+
 ### Singleton
 
 Para utilizar o princípio singleton, basta passar o parâmetro singleton como true na função inject
@@ -274,7 +289,7 @@ container.scan("myapp.services", "myapp.repositories", exclude=["*.tests*"], tag
 - [x] Escaneamento explícito de pacotes e auto-descoberta
 - [x] Suporte ao singleton
 - [x] Injetar valores em funções ou construtores de classe `__init__` baseado na assinatura de argumentos
-- [ ] Adicionar suporte à kwargs quando injetando valores em funções
+- [x] Adicionar suporte à kwargs quando injetando valores em funções
 
 ## Versionamento e Fluxo de Release
 
