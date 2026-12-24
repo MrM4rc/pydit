@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "python-pydit"
-version = "1.1.0"
+version = "1.2.0"
 description = "Zero-dependency, Protocol-driven Dependency Injection container for Python with strict typing support"
 authors = ["Marcelo Almeida (MrM4rc) <marcelorap345@gmail.com>"]
 license = "BSD-3-Clause"
@@ -73,7 +73,7 @@ include = "pydit"
 
 [project]
 name = "python-pydit"
-version = "1.1.0"
+version = "1.2.0"
 description = "Zero-dependency, Protocol-driven Dependency Injection container for Python with strict typing support"
 authors = [{name = "Marcelo Almeida (MrM4rc)", email = "marcelorap345@gmail.com"}]
 license = {text = "BSD-3-Clause"}
