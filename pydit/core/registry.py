@@ -1,11 +1,12 @@
 from collections.abc import ValuesView
 import functools
 import inspect
-from typing import Any, Callable, Generic, Protocol, get_type_hints
+from typing import Any, Callable, Generic, Protocol
 
 from pydit.core.dependencies import Dependency
 from pydit.exceptions.invalid_factory import InvalidFactoryException
 from pydit.types.dependency import IDependency
+from pydit.utils.annotations import resolve_return_annotation
 from pydit.utils.get_class_token import get_class_token
 
 
@@ -36,6 +37,8 @@ def _is_async_callable(factory: Callable[..., Any]) -> bool:
 def _extract_factory_return_type(factory: Callable[..., Any]) -> Any:
     """Extract a concrete or abstract return type annotation from a factory."""
     target = _unwrap_partial(factory)
+    if not inspect.isclass(target) and hasattr(target, "__wrapped__"):
+        target = _unwrap_partial(inspect.unwrap(target))
 
     if inspect.isfunction(target) or inspect.ismethod(target):
         hint_target: Any = target
@@ -44,12 +47,7 @@ def _extract_factory_return_type(factory: Callable[..., Any]) -> Any:
     else:
         return None
 
-    try:
-        hints = get_type_hints(hint_target)
-    except (TypeError, NameError):
-        return None
-
-    return_type = hints.get("return")
+    return_type = resolve_return_annotation(hint_target)
     if return_type is None or return_type is type(None) or return_type is Any:
         return None
 

@@ -13,10 +13,18 @@ from pydit.core.signature import are_method_signatures_compatible
 from pydit.exceptions.dependency_not_found import PyDitDependencyNotFoundException
 from pydit.exceptions.missing_default_value import MissingDefaultValueException
 from pydit.types.dependency import IDependency
+from pydit.utils.annotations import (
+    get_signature_safe,
+    resolve_annotation,
+    resolve_public_class_annotations,
+)
 from pydit.utils.is_dunder import is_dunder
 from pydit.utils.logging import LoggerInterface, get_logger
 from pydit.utils.remove_dunders import remove_dunders
-from pydit.utils.remove_private_protected import remove_private_and_protected_items
+from pydit.utils.remove_private_protected import (
+    is_private_or_protected,
+    remove_private_and_protected_items,
+)
 
 
 DependencyMapping = list[tuple[IDependency, "DependencyMapping", bool]]
@@ -164,6 +172,9 @@ class DependencyResolver:
         check_dunders: bool = False,
         dunders_to_check: Literal["all"] | list[str] = "all",
     ) -> bool:
+        if not inspect.isclass(type_):
+            return False
+
         if dependency.is_factory:
             if dependency.return_type is None or not inspect.isclass(
                 dependency.return_type
@@ -171,19 +182,23 @@ class DependencyResolver:
                 return False
             dep_klass: Any = dependency.return_type
         else:
+            if inspect.isfunction(dependency.value) or inspect.ismethod(
+                dependency.value
+            ):
+                return False
             dep_klass = (
                 dependency.value
-                if callable(dependency.value)
+                if inspect.isclass(dependency.value)
                 else dependency.value.__class__
             )
 
-        type_attributes = remove_private_and_protected_items(
-            get_type_hints(type_), type_
-        )
-        dep_attributes = remove_private_and_protected_items(
-            get_type_hints(dep_klass), dep_klass
-        )
-        if type_attributes != dep_attributes:
+        type_attributes = self._get_public_class_hints(type_)
+        dep_attributes = self._get_public_class_hints(dep_klass)
+        if (
+            type_attributes is None
+            or dep_attributes is None
+            or type_attributes != dep_attributes
+        ):
             return False
 
         type_properties = self._get_properties(type_, check_dunders, dunders_to_check)
@@ -198,6 +213,16 @@ class DependencyResolver:
             return False
 
         return self._are_methods_compatible(type_, dep_klass, remaining_properties)
+
+    def _get_public_class_hints(self, klass: type[Any]) -> dict[str, Any] | None:
+        try:
+            return remove_private_and_protected_items(get_type_hints(klass), klass)
+        except (NameError, AttributeError, TypeError):
+            pass
+        try:
+            return resolve_public_class_annotations(klass, is_private_or_protected)
+        except (NameError, AttributeError, TypeError):
+            return None
 
     def _are_methods_compatible(
         self,
@@ -270,13 +295,14 @@ class DependencyResolver:
                 continue
 
             response.extend(
-                self._handle_dependency_parameter(parameter, solved_types)
+                self._handle_dependency_parameter(type_, parameter, solved_types)
             )
 
         return response
 
     def _handle_dependency_parameter(
         self,
+        owner: type[Any] | Callable[..., Any],
         parameter: inspect.Parameter,
         solved_types: SolvedTypesCache,
     ) -> DependencyMapping:
@@ -285,7 +311,7 @@ class DependencyResolver:
         token: str | None = None
 
         if isinstance(constructor_dependency, EmptyDependency):
-            annotation_type = parameter.annotation
+            annotation_type = resolve_annotation(parameter.annotation, owner)
         elif isinstance(constructor_dependency, Dependency):
             annotation_type = constructor_dependency.value
             token = constructor_dependency.token
@@ -311,7 +337,7 @@ class DependencyResolver:
     def _get_callable_parameters(
         self, type_: type[Any] | Callable[..., Any]
     ) -> MappingProxyType[str, inspect.Parameter]:
-        signature = inspect.signature(type_, eval_str=True)
+        signature = get_signature_safe(type_)
         return signature.parameters
 
     def _extract_singleton_from_meta(self, dependency: IDependency) -> bool:

@@ -13,6 +13,12 @@ from typing import (
     get_type_hints,
 )
 
+from pydit.utils.annotations import (
+    get_raw_annotations,
+    get_signature_safe,
+    resolve_annotation,
+)
+
 _CO_VARARGS = 0x04
 _CO_VARKEYWORDS = 0x08
 _EMPTY_FROZENSET: frozenset[str] = frozenset()
@@ -93,8 +99,8 @@ def _extract_from_inspect_signature(
     *,
     skip_first_param: bool,
 ) -> _MethodSignature:
-    """Fallback signature extractor using inspect.signature."""
-    sig = inspect.signature(target)
+    """Fallback signature extractor using safe signature inspection."""
+    sig = get_signature_safe(target)
     params = list(sig.parameters.values())
 
     if skip_first_param and params and params[0].kind in (
@@ -250,6 +256,13 @@ def _resolve_nested_forward_refs(
     return annotation
 
 
+def _read_annotations_direct(target: Callable[..., Any]) -> dict[str, Any] | None:
+    """Read __annotations__ without swallowing AttributeError from PEP 649 __annotate__."""
+    if getattr(target, "__annotate__", None) is not None:
+        return cast(dict[str, Any] | None, cast(Any, target).__annotations__)
+    return getattr(target, "__annotations__", None)
+
+
 def get_hints_fast(func: Callable[..., Any]) -> dict[str, Any]:
     """Return resolved annotations without get_type_hints overhead on fast path."""
     explicit_sig: inspect.Signature | None = getattr(func, "__signature__", None)
@@ -259,7 +272,7 @@ def get_hints_fast(func: Callable[..., Any]) -> dict[str, Any]:
     target_sig: inspect.Signature | None = getattr(target, "__signature__", None)
     if target_sig is not None:
         return _hints_from_signature(target_sig)
-    annotations: dict[str, Any] | None = getattr(target, "__annotations__", None)
+    annotations = _read_annotations_direct(target)
     if not annotations:
         return {}
     if any(_has_unresolved_annotation(val) for val in annotations.values()):
@@ -479,6 +492,71 @@ def _check_variadic_type_hints(
     return True
 
 
+def _needs_dep_var_kw(
+    proto: _MethodSignature,
+    dep: _MethodSignature,
+    p_pos: tuple[str, ...],
+    d_pos: tuple[str, ...],
+    dep_named: set[str],
+) -> bool:
+    if not dep.var_kw_name:
+        return False
+    if proto.has_var_kw:
+        return True
+    if any(kw not in dep_named for kw in proto.kwonly_params):
+        return True
+    start_idx = max(len(d_pos), len(proto.posonly_params))
+    return any(name not in dep.kwonly_params for name in p_pos[start_idx:])
+
+
+def _collect_compared_hint_names(
+    proto: _MethodSignature,
+    dep: _MethodSignature,
+) -> tuple[set[str], set[str]]:
+    """Collect parameter and return names that participate in type comparison."""
+    p_pos = proto.posonly_params + proto.pos_or_kw_params
+    d_pos = dep.posonly_params + dep.pos_or_kw_params
+    dep_named = set(dep.kwonly_params) | set(dep.pos_or_kw_params)
+
+    proto_names: set[str] = {"return", *p_pos, *proto.kwonly_params}
+    if proto.var_pos_name:
+        proto_names.add(proto.var_pos_name)
+    if proto.var_kw_name:
+        proto_names.add(proto.var_kw_name)
+
+    dep_names: set[str] = {"return", *d_pos[: len(p_pos)]}
+    dep_names.update(name for name in proto.pos_or_kw_params if name in dep.kwonly_params)
+    dep_names.update(kw for kw in proto.kwonly_params if kw in dep_named)
+    if dep.var_pos_name and (len(p_pos) > len(d_pos) or proto.has_var_pos):
+        dep_names.add(dep.var_pos_name)
+    if dep.var_kw_name and _needs_dep_var_kw(proto, dep, p_pos, d_pos, dep_named):
+        dep_names.add(dep.var_kw_name)
+    if proto.has_var_pos:
+        dep_names.update(d_pos[len(p_pos):])
+    if proto.has_var_kw:
+        proto_kw_names = set(proto.pos_or_kw_params) | set(proto.kwonly_params)
+        dep_names.update(
+            name
+            for name in dep.pos_or_kw_params + dep.kwonly_params
+            if name not in proto_kw_names
+        )
+    return proto_names, dep_names
+
+
+def _get_hints_for_names(func: Callable[..., Any], names: set[str]) -> dict[str, Any]:
+    """Return hints via fast path, falling back to resolving only compared names."""
+    try:
+        return get_hints_fast(func)
+    except (NameError, AttributeError):
+        target = _unwrap_function(func)
+        raw = get_raw_annotations(target)
+        return {
+            name: resolve_annotation(raw[name], target, include_extras=True)
+            for name in names
+            if name in raw
+        }
+
+
 def _check_type_compatibility(
     proto_sig: _MethodSignature,
     dep_sig: _MethodSignature,
@@ -486,8 +564,12 @@ def _check_type_compatibility(
     dep_func: Callable[..., Any],
 ) -> bool:
     """Verify parameter and return type annotations are compatible."""
-    proto_hints = get_hints_fast(proto_func)
-    dep_hints = get_hints_fast(dep_func)
+    proto_names, dep_names = _collect_compared_hint_names(proto_sig, dep_sig)
+    try:
+        proto_hints = _get_hints_for_names(proto_func, proto_names)
+        dep_hints = _get_hints_for_names(dep_func, dep_names)
+    except (NameError, AttributeError, TypeError):
+        return False
 
     if _get_return_hint(proto_hints) != _get_return_hint(dep_hints):
         return False
