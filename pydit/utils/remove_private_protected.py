@@ -50,5 +50,9 @@ def _remove_private_and_protected_items_dict(items: DictItemType, klass: Callabl
     return response
 
 
-def _is_private_or_protected(key: str, klass: CallableType) -> bool:
+def is_private_or_protected(key: str, klass: CallableType) -> bool:
     return key.find(f"_{klass.__name__}__") != -1 or key.startswith("_")
+
+
+def _is_private_or_protected(key: str, klass: CallableType) -> bool:
+    return is_private_or_protected(key, klass)

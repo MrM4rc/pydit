@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "python-pydit"
-version = "1.1.0"
+version = "1.2.0"
 description = "Zero-dependency, Protocol-driven Dependency Injection container for Python with strict typing support"
 authors = ["Marcelo Almeida (MrM4rc) <marcelorap345@gmail.com>"]
 license = "BSD-3-Clause"
@@ -32,6 +32,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
 ]
@@ -42,12 +43,11 @@ python = "^3.10"
 
 [tool.poetry.group.dev.dependencies]
 pyright = "^1.1.382.post1"
-flake8 = "^7.0.0"
+flake8 = "^7.3.0"
 debugpy = "^1.8.6"
 black = "^24.8.0"
-pyproject-flake8 = "^7.0.0"
 basedpyright = "^1.18.2"
-pytest = "^8.3.3"
+pytest = "^8.4.0"
 
 [build-system]
 requires = ["poetry-core"]
@@ -55,9 +55,6 @@ build-backend = "poetry.core.masonry.api"
 
 [tool.black]
 line-length = 115
-
-[tool.flake8]
-max-line-length = 115
 
 [tool.pyright]
 typeCheckingMode = "strict"
@@ -76,7 +73,7 @@ include = "pydit"
 
 [project]
 name = "python-pydit"
-version = "1.1.0"
+version = "1.2.0"
 description = "Zero-dependency, Protocol-driven Dependency Injection container for Python with strict typing support"
 authors = [{name = "Marcelo Almeida (MrM4rc)", email = "marcelorap345@gmail.com"}]
 license = {text = "BSD-3-Clause"}
@@ -105,6 +102,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
 ]

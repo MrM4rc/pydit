@@ -10,7 +10,6 @@ from typing import (
     Protocol,
     TypeVar,
     cast,
-    get_type_hints,
     overload,
 )
 
@@ -26,18 +25,31 @@ from pydit.exceptions.missing_property_type import MissingPropertyTypeException
 from pydit.types.dependency import IDependency
 from pydit.types.dependency_property import DependencyPropertyType
 from pydit.types.dependency_proxy import DependencyProxy, UnresolvedDependency
+from pydit.utils.annotations import (
+    get_raw_annotations,
+    get_signature_safe,
+    resolve_annotation,
+)
 from pydit.utils.logging import LoggerInterface, NoOpLogger
 
 
 R = TypeVar("R")
 F = TypeVar("F", bound=Callable[..., Any])
 _MISSING: Any = object()
+_UNRESOLVED_TYPE: Any = object()
+
+
+def _resolve_property_return_type(
+    func: Callable[..., Any], raw_return: Any
+) -> Any:
+    """Resolve only a property's return annotation without evaluating its parameters."""
+    return resolve_annotation(raw_return, func, normalize_none=True)
 
 
 class GetInstanceFnType(Protocol[R]):
     def __call__(
         self,
-        type_: type[R] | Callable[..., Any],
+        type_: type[R] | Callable[..., Any] | None = None,
         token: str | None = None,
         singleton: bool = False,
     ) -> R: ...
@@ -92,7 +104,7 @@ def _get_injected_call_spec(
     if not injected_args:
         return None
 
-    sig = inspect.signature(fn)
+    sig = get_signature_safe(fn)
     injected_param_names: list[str] = []
     posonly_names: set[str] = set()
     var_kw_name: str | None = None
@@ -205,7 +217,7 @@ def _invoke_factory(
 
     parameters = [
         param
-        for param in inspect.signature(factory).parameters.values()
+        for param in get_signature_safe(factory).parameters.values()
         if param.kind
         not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
     ]
@@ -329,7 +341,8 @@ class PyDit:
         return decorator
 
     class DependencyProperty(DependencyPropertyType[R]):
-        _inject_type: type[R] | Callable[..., Any]
+        _func: Callable[..., R]
+        _inject_type: type[R] | Callable[..., Any] | None
         _token: str | None = None
         _get_value_fn: GetInstanceFnType[R]
         _singleton: bool = False
@@ -343,23 +356,51 @@ class PyDit:
             get_value_fn: GetInstanceFnType[R],
             singleton: bool = False,
         ) -> None:
-            hints = get_type_hints(func)
-
-            self._inject_type = cast(type[R], hints.get("return"))
+            self._func = func
             self._token = token
             self._get_value_fn = get_value_fn
             self._singleton = singleton
             self._attr_name = func.__name__
 
-            if self._inject_type is None:
+            raw_annotations = get_raw_annotations(func)
+            if "return" not in raw_annotations:
                 raise MissingPropertyTypeException
+
+            # With a truthy token, lookup ignores type_; skip evaluating return annotation.
+            if self._token:
+                self._inject_type = None
+                return
+
+            try:
+                resolved = _resolve_property_return_type(
+                    func, raw_annotations["return"]
+                )
+            except (NameError, AttributeError):
+                self._inject_type = _UNRESOLVED_TYPE
+                return
+
+            self._inject_type = cast(type[R], resolved)
+
+        def _resolve_inject_type(self) -> type[R] | Callable[..., Any] | None:
+            if self._inject_type is not _UNRESOLVED_TYPE:
+                return self._inject_type
+
+            raw_annotations = get_raw_annotations(self._func)
+            if "return" not in raw_annotations:
+                raise MissingPropertyTypeException
+
+            resolved = _resolve_property_return_type(
+                self._func, raw_annotations["return"]
+            )
+            self._inject_type = cast(type[R], resolved)
+            return self._inject_type
 
         def __set_name__(self, owner: Any, name: str) -> None:
             self._attr_name = name
 
         def _resolve_value(self) -> R:
             return self._get_value_fn(
-                type_=self._inject_type,
+                type_=self._resolve_inject_type(),
                 token=self._token,
                 singleton=self._singleton,
             )
