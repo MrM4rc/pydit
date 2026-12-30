@@ -21,6 +21,7 @@ O PyDIT permite que sua lógica de negócio dependa apenas de abstrações (`typ
 - **Compatibilidade estrutural em runtime com `Protocol`**: Dependa de interfaces `typing.Protocol` sem obrigar herança explícita nas implementações — além de herança `abc.ABC` e tokens explícitos.
 - **Múltiplos estilos de injeção**: Construtor (`__init__`), propriedades preguiçosas (`@pydit.inject()`) e funções `sync`/`async` (com `kwargs`, parâmetros *keyword-only* `*` e sobrescrita em tempo de chamada).
 - **Factories, singletons e ciclos**: Funções *factory* com construção em runtime, cache de singleton *thread-safe*, containers `PyDit()` isolados e resolução preguiçosa de ciclos via `DependencyProxy`.
+- **Escopos e encerramento de recursos**: Lifetimes explícitos (`transient`, `scoped`, `singleton`), blocos `container.scope(overrides=...)` isolados por `ContextVar`, escopos aninhados e teardown síncrono via `yield` em ordem LIFO estrita.
 - **Escaneamento explícito de pacotes**: Descubra alvos `@injectable` e `@injectable_factory` na inicialização via `container.scan(...)` com filtros `exclude` e perfis aditivos de `tags`.
 
 ## Instalação
@@ -252,6 +253,64 @@ create_service(user_data={"name": "Alice"})
 create_service(user_data={"name": "Alice"}, repository=custom_repo)
 ```
 
+### Lifetimes e Escopos
+
+O PyDIT suporta três lifetimes explícitos via `Lifetime` (ou strings literais `"transient"`, `"scoped"`, `"singleton"`):
+
+- **`Lifetime.TRANSIENT`** *(padrão)*: Cria uma nova instância a cada resolução.
+- **`Lifetime.SCOPED`**: Compartilha uma única instância dentro de um bloco `with container.scope():`, com isolamento entre threads, tarefas `asyncio` e instâncias distintas de `PyDit` usando um `ContextVar` por container.
+- **`Lifetime.SINGLETON`**: Mantém uma única instância em cache por container.
+
+Os parâmetros `singleton=True` / `singleton=False` permanecem 100% retrocompatíveis (`singleton=True` equivale a `Lifetime.SINGLETON`). Combinações incompatíveis (como `singleton=True` junto com `lifetime="scoped"`, sobrescrever uma dependência registrada como `"scoped"`/`"singleton"` com outro lifetime ou registrar uma instância não-chamável como `"scoped"`) lançam `LifetimeConflictException`.
+
+```python
+from pydit import FunctionInject, Lifetime, PyDit
+
+container = PyDit()
+container.add_dependency(UnitOfWork, lifetime=Lifetime.SCOPED)
+container.add_dependency(UserRepo)  # transient; depende de UnitOfWork
+container.add_dependency(OrderRepo)  # transient; depende de UnitOfWork
+
+with container.scope(overrides={"tenant_id": "acme"}) as scope:
+    users = container.get_value(UserRepo)
+    orders = container.get_value(OrderRepo)
+    assert users.uow is orders.uow
+    assert scope.get_value(token="tenant_id") == "acme"
+```
+
+- **Escopos aninhados**: Cada `with container.scope():` aninhado mantém seu próprio cache `"scoped"` e sua própria pilha de teardown, herdando apenas os `overrides` não sobrescritos do escopo pai. Chamar `outer.get_value(...)` resolve explicitamente contra `outer` mesmo dentro de um escopo filho. Usar um escopo já fechado lança `ScopeClosedException`.
+- **Contrato de `overrides`**: Os valores em `overrides` são sempre tratados como constantes prontas (mesmo se forem chamáveis), não precisam estar registrados globalmente e têm precedência sobre o registro por token, tipo exato, MRO ou compatibilidade estrutural de `Protocol`. Durante a construção de um `"singleton"`, `overrides` globais são ignorados; depender de algo `"scoped"` ou exclusivo de `overrides` (direta ou transitivamente) lança `CaptiveDependencyException`.
+- **Compatibilidade com `@container.inject()`**: `DependencyProperty` verifica `overrides` do escopo ativo antes de consultar `instance.__dict__` e não grava em cache quando a resolução depende de escopo (direta ou transitivamente).
+- **Teardown síncrono com `yield`**: Factories geradoras anotadas com `Iterator[T]` ou `Generator[T, ...]` executam a inicialização até o `yield`, propagam exceções via `gen.throw(...)` (permitindo `commit`/`rollback`/`close`) e exigem exatamente um `yield`:
+
+```python
+from collections.abc import Iterator
+from pydit import PyDit
+
+container = PyDit()
+
+
+@container.factory(lifetime="scoped")
+def make_uow() -> Iterator[UnitOfWork]:
+    uow = UnitOfWork()
+    try:
+        yield uow
+        uow.commit()
+    except Exception:
+        uow.rollback()
+        raise
+    finally:
+        uow.close()
+
+
+with container.scope():
+    uow = container.get_value(UnitOfWork)
+# Os teardowns rodam em ordem LIFO estrita ao sair do escopo.
+```
+
+- **Propriedade do teardown**: Factories `yield` com lifetime efetivo `"singleton"` (e factories `yield` `"transient"` construídas durante a inicialização de um singleton) são associadas à pilha do container e encerradas em ordem LIFO via `with container:` ou `container.close()` (preservando os registros). Factories `yield` `"scoped"` e `"transient"` fora de singletons pertencem ao escopo ativo (lançando `NoActiveScopeException` fora de um escopo). `container.clear()` executa os teardowns pendentes antes de limpar os registros e o cache de singletons.
+- **Novas exceções** (todas herdando de `CustomException` e exportadas em `pydit`): `NoActiveScopeException`, `ScopeClosedException`, `CaptiveDependencyException` e `LifetimeConflictException`.
+
 ### Singleton
 
 Para reutilizar uma única instância por container, passe `singleton=True` em `@pydit.inject(...)` ou `FunctionInject(...)`:
@@ -363,6 +422,7 @@ container.scan(
 - [x] Funções factory para construção de dependências em tempo de execução
 - [x] Escaneamento explícito de pacotes e auto-descoberta
 - [x] Suporte ao singleton
+- [x] Lifetimes explícitos (`transient`, `scoped`, `singleton`), escopos isolados por `ContextVar`, `overrides` e teardown síncrono via `yield`
 - [x] Injetar valores em funções ou construtores de classe `__init__` baseado na assinatura de argumentos
 - [x] Adicionar suporte à kwargs quando injetando valores em funções
 

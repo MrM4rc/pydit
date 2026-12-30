@@ -1,5 +1,7 @@
 from typing import Any, Protocol
 
+from pydit.core.lifetimes import Lifetime
+
 
 class IDependency(Protocol):
     value: Any
@@ -20,3 +22,5 @@ class IDependency(Protocol):
     """
     is_factory: bool
     return_type: Any
+    lifetime: Lifetime
+    is_generator: bool

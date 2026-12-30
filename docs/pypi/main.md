@@ -19,6 +19,7 @@ PyDIT lets your business logic depend on abstractions (`typing.Protocol` or `abc
 - **Runtime structural `Protocol` matching**: Depend on `typing.Protocol` interfaces without forcing concrete classes to inherit from them — alongside `abc.ABC` inheritance and explicit tokens.
 - **Flexible injection styles**: Constructor (`__init__`), lazy `@pydit.inject()` properties, and sync/async function injection (`kwargs`, keyword-only `*`, and call-time overrides).
 - **Factories, singletons & circular graphs**: Runtime factory callables, thread-safe singleton caching, isolated `PyDit()` containers, and lazy `DependencyProxy` circular dependency resolution.
+- **Scoped lifetimes & resource teardown**: Explicit `transient`, `scoped`, and `singleton` lifetimes, `ContextVar`-isolated `container.scope(overrides=...)` blocks, nested scopes, and sync `yield` generator teardown in strict LIFO order.
 - **Explicit opt-in package scanning**: Discover `@injectable` and `@injectable_factory` targets on startup with `container.scan(...)`, `exclude` glob filters, and additive `tags` profiles.
 
 ## Install
@@ -250,6 +251,64 @@ create_service(user_data={"name": "Alice"})
 create_service(user_data={"name": "Alice"}, repository=custom_repo)
 ```
 
+### Lifetimes & Scopes
+
+PyDIT supports three explicit lifetimes via `Lifetime` (or string literals `"transient"`, `"scoped"`, `"singleton"`):
+
+- **`Lifetime.TRANSIENT`** *(default)*: Creates a new instance on every resolution.
+- **`Lifetime.SCOPED`**: Shares one instance per active `with container.scope():` block, isolated across threads, `asyncio` tasks, and separate `PyDit` instances via a per-container `ContextVar`.
+- **`Lifetime.SINGLETON`**: Caches one instance per container.
+
+Existing `singleton=True` / `singleton=False` call-site flags remain 100% backward-compatible (`singleton=True` maps to `Lifetime.SINGLETON`). Incompatible combinations (such as passing `singleton=True` with `lifetime="scoped"`, overriding a registered `"scoped"`/`"singleton"` dependency with a different lifetime, or registering a non-callable instance with `lifetime="scoped"`) raise `LifetimeConflictException`.
+
+```python
+from pydit import FunctionInject, Lifetime, PyDit
+
+container = PyDit()
+container.add_dependency(UnitOfWork, lifetime=Lifetime.SCOPED)
+container.add_dependency(UserRepo)  # transient; depends on UnitOfWork
+container.add_dependency(OrderRepo)  # transient; depends on UnitOfWork
+
+with container.scope(overrides={"tenant_id": "acme"}) as scope:
+    users = container.get_value(UserRepo)
+    orders = container.get_value(OrderRepo)
+    assert users.uow is orders.uow
+    assert scope.get_value(token="tenant_id") == "acme"
+```
+
+- **Nested scopes**: Each nested `with container.scope():` owns its own isolated `"scoped"` instance cache and teardown stack while inheriting only non-overridden `overrides` from its parent scope. Calling `outer.get_value(...)` explicitly targets `outer` even while an inner scope is active. Using a closed scope raises `ScopeClosedException`.
+- **Overrides contract**: `overrides` values are always treated as pre-built constants (even if callable), do not need to be globally registered, and are checked before the container registry by token, exact type, MRO, or `Protocol` compatibility. During `"singleton"` construction, global overrides are ignored; depending on a `"scoped"` dependency or an override-only key (directly or transitively) raises `CaptiveDependencyException`.
+- **Property injection compatibility**: `@container.inject()` checks active scope overrides before `instance.__dict__` caching and skips instance caching whenever resolution touches a scope directly or transitively.
+- **Sync `yield` resource teardown**: Generator factories annotated with `Iterator[T]` or `Generator[T, ...]` execute setup up to `yield`, propagate exceptions via `gen.throw(...)` (supporting `commit`/`rollback`/`close`), and enforce a single `yield`:
+
+```python
+from collections.abc import Iterator
+from pydit import PyDit
+
+container = PyDit()
+
+
+@container.factory(lifetime="scoped")
+def make_uow() -> Iterator[UnitOfWork]:
+    uow = UnitOfWork()
+    try:
+        yield uow
+        uow.commit()
+    except Exception:
+        uow.rollback()
+        raise
+    finally:
+        uow.close()
+
+
+with container.scope():
+    uow = container.get_value(UnitOfWork)
+# Teardowns run in strict LIFO order on scope exit.
+```
+
+- **Teardown ownership**: `"singleton"` `yield` factories (and `"transient"` `yield` factories constructed during singleton initialization) attach to the container's teardown stack and close in LIFO order via `with container:` or `container.close()` (keeping registrations intact). `"scoped"` and `"transient"` `yield` factories attach to the active scope (raising `NoActiveScopeException` outside a scope). `container.clear()` closes pending sync teardowns before clearing registrations and cached singletons.
+- **New exceptions** (all inheriting from `CustomException` and exported from `pydit`): `NoActiveScopeException`, `ScopeClosedException`, `CaptiveDependencyException`, and `LifetimeConflictException`.
+
 ### Singleton
 
 To cache and reuse a single instance per container, pass `singleton=True` to `@pydit.inject(...)` or `FunctionInject(...)`:
@@ -361,5 +420,6 @@ container.scan(
 - [x] Factory functions for runtime dependency construction
 - [x] Explicit package scanning and auto-discovery
 - [x] Singleton support
+- [x] Explicit lifetimes (`transient`, `scoped`, `singleton`), `ContextVar`-isolated scopes, overrides, and sync `yield` resource teardown
 - [x] Inject values in function calls or class constructor `__init__` based on the arguments' signatures
 - [x] Add support for kwargs when inject values in functions

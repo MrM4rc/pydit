@@ -1,10 +1,18 @@
+import collections.abc
 from collections.abc import ValuesView
 import functools
 import inspect
-from typing import Any, Callable, Generic, Protocol
+import types
+from typing import Any, Callable, Generic, Protocol, get_args, get_origin
 
 from pydit.core.dependencies import Dependency
+from pydit.core.lifetimes import (
+    Lifetime,
+    LifetimeLiteral,
+    normalize_lifetime,
+)
 from pydit.exceptions.invalid_factory import InvalidFactoryException
+from pydit.exceptions.lifetime_conflict import LifetimeConflictException
 from pydit.types.dependency import IDependency
 from pydit.utils.annotations import resolve_return_annotation
 from pydit.utils.get_class_token import get_class_token
@@ -34,11 +42,46 @@ def _is_async_callable(factory: Callable[..., Any]) -> bool:
     return False
 
 
-def _extract_factory_return_type(factory: Callable[..., Any]) -> Any:
+def _is_sync_generator_callable(factory: Callable[..., Any]) -> bool:
+    """Return True for sync generator functions or generator __call__ objects.
+
+    Does not unwrap ``__wrapped__`` so ``@contextlib.contextmanager`` wrappers
+    are not misclassified as generator factories.
+    """
+    target = _unwrap_partial(factory)
+    if inspect.isgeneratorfunction(target):
+        return True
+    if not inspect.isclass(target):
+        call_method = getattr(target, "__call__", None)
+        return inspect.isgeneratorfunction(call_method)
+    return False
+
+
+def _unwrap_generator_return_type(return_type: Any) -> Any:
+    """Extract yielded type T from Iterator[T] or Generator[T, ...]."""
+    origin = get_origin(return_type)
+    if origin in (collections.abc.Iterator, collections.abc.Generator):
+        args = get_args(return_type)
+        if not args:
+            return None
+        yielded = args[0]
+        if yielded is None or yielded is type(None) or yielded is Any:
+            return None
+        return yielded
+    return return_type
+
+
+def _extract_factory_return_type(
+    factory: Callable[..., Any],
+    *,
+    is_generator: bool = False,
+) -> Any:
     """Extract a concrete or abstract return type annotation from a factory."""
     target = _unwrap_partial(factory)
     if not inspect.isclass(target) and hasattr(target, "__wrapped__"):
-        target = _unwrap_partial(inspect.unwrap(target))
+        unwrapped = _unwrap_partial(inspect.unwrap(target))
+        if is_generator or not inspect.isgeneratorfunction(unwrapped):
+            target = unwrapped
 
     if inspect.isfunction(target) or inspect.ismethod(target):
         hint_target: Any = target
@@ -50,6 +93,11 @@ def _extract_factory_return_type(factory: Callable[..., Any]) -> Any:
     return_type = resolve_return_annotation(hint_target)
     if return_type is None or return_type is type(None) or return_type is Any:
         return None
+
+    if is_generator:
+        return_type = _unwrap_generator_return_type(return_type)
+        if return_type is None or return_type is type(None) or return_type is Any:
+            return None
 
     return return_type
 
@@ -63,10 +111,26 @@ class DependencyRegistry:
             type[Any] | Callable[..., Any], list[IDependency]
         ] = {}
 
-    def register(self, value: Any, *, token: str | None = None) -> IDependency:
+    def register(
+        self,
+        value: Any,
+        *,
+        token: str | None = None,
+        lifetime: Lifetime | LifetimeLiteral = Lifetime.TRANSIENT,
+    ) -> IDependency:
         """Register a dependency value or class and index its type hierarchy."""
+        normalized_lifetime = normalize_lifetime(lifetime)
+        if normalized_lifetime is Lifetime.SCOPED and not callable(value):
+            raise LifetimeConflictException(
+                "Non-callable instances cannot be registered with lifetime='scoped'."
+            )
+
         resolved_token = self.resolve_token(value, token)
-        dependency = Dependency(value=value, token=resolved_token)
+        dependency = Dependency(
+            value=value,
+            token=resolved_token,
+            lifetime=normalized_lifetime,
+        )
 
         # Pop before re-inserting so re-registered tokens stay newest in iteration order.
         if self._dependencies.pop(resolved_token, None) is not None:
@@ -77,9 +141,14 @@ class DependencyRegistry:
         return dependency
 
     def register_factory(
-        self, factory: Callable[..., Any], *, token: str | None = None
+        self,
+        factory: Callable[..., Any],
+        *,
+        token: str | None = None,
+        lifetime: Lifetime | LifetimeLiteral = Lifetime.TRANSIENT,
     ) -> IDependency:
         """Register a factory callable and index its return type hierarchy."""
+        normalized_lifetime = normalize_lifetime(lifetime)
         if not callable(factory):
             raise InvalidFactoryException("Factory must be callable.")
         if _is_async_callable(factory):
@@ -87,10 +156,15 @@ class DependencyRegistry:
                 "Async factory functions are not supported."
             )
 
-        return_type = _extract_factory_return_type(factory)
+        is_generator = _is_sync_generator_callable(factory)
+        return_type = _extract_factory_return_type(
+            factory, is_generator=is_generator
+        )
         has_indexable_return = (
             return_type is not None
             and inspect.isclass(return_type)
+            and not isinstance(return_type, types.GenericAlias)
+            and get_origin(return_type) is None
             and return_type not in _IGNORED_RETURN_TYPES
         )
         if token is None and not has_indexable_return:
@@ -105,6 +179,8 @@ class DependencyRegistry:
             token=resolved_token,
             is_factory=True,
             return_type=return_type,
+            lifetime=normalized_lifetime,
+            is_generator=is_generator,
         )
 
         # Pop before re-inserting so re-registered tokens stay newest in iteration order.
