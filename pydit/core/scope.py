@@ -56,6 +56,19 @@ class Scope:
             self._context_token = self._container._current_scope.set(self)
         return self
 
+    def _try_reset_context_token(self) -> None:
+        with self._lock:
+            context_token = self._context_token
+            if context_token is None:
+                return
+            if self._container._current_scope.get() is not self:
+                return
+            try:
+                self._container._current_scope.reset(context_token)
+            except ValueError:
+                return
+            self._context_token = None
+
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
@@ -64,10 +77,13 @@ class Scope:
     ) -> bool:
         with self._lock:
             if self._closed:
-                return False
-            self._closed = True
-            context_token = self._context_token
-            self._context_token = None
+                already_closed = True
+            else:
+                already_closed = False
+                self._closed = True
+        if already_closed:
+            self._try_reset_context_token()
+            return False
         try:
             return self._teardown_stack.close(exc_type, exc_val, exc_tb)
         finally:
@@ -75,11 +91,7 @@ class Scope:
                 self._scoped_instances.clear()
                 self._parent = None
                 self._entered = False
-            if context_token is not None:
-                try:
-                    self._container._current_scope.reset(context_token)
-                except ValueError:
-                    pass
+            self._try_reset_context_token()
 
     def close(self) -> None:
         """Close the scope and execute all registered teardowns in LIFO order."""
@@ -93,7 +105,7 @@ class Scope:
         lifetime: Lifetime | LifetimeLiteral | None = None,
     ) -> R:
         """Resolve a dependency explicitly against this scope."""
-        if self._closed:
+        if self.is_closed:
             raise ScopeClosedException()
         return self._container._get_value_in_scope(
             type_=type_,
@@ -174,6 +186,8 @@ class Scope:
 
     def _set_cached(self, key: Any, value: Any) -> None:
         with self._lock:
+            if self._closed:
+                raise ScopeClosedException()
             self._scoped_instances[key] = value
 
     def _register_teardown(self, cm: AbstractContextManager[Any]) -> None:

@@ -362,6 +362,23 @@ class DependencyResolver:
 
         return nodes
 
+    def validate_override_lifetime(
+        self,
+        type_: Any,
+        token: str | None,
+        requested: Lifetime,
+    ) -> None:
+        """Validate requested lifetime against an existing registered dependency."""
+        existing = self._lookup_dependency(type_, token)
+        if existing is None:
+            return
+        effective = resolve_effective_lifetime(existing.lifetime, requested)
+        if effective is Lifetime.SCOPED and not callable(existing.value):
+            raise LifetimeConflictException(
+                f"Non-callable dependency '{existing.token}' cannot have "
+                "lifetime='scoped'."
+            )
+
     def _resolve_dependency_parameter_node(
         self,
         owner: type[Any] | Callable[..., Any],
@@ -383,6 +400,10 @@ class DependencyResolver:
                 annotation_type, token
             )
             if found:
+                if param_requested is not None:
+                    self.validate_override_lifetime(
+                        annotation_type, token, param_requested
+                    )
                 plan_context.touched_scope = True
                 return _make_override_node(annotation_type, token, override_val)
 

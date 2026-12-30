@@ -1439,6 +1439,7 @@ class CaptiveDependencyAndCircularScopeTest(unittest.TestCase):
                 t.join(timeout=5)
 
         self.assertEqual(closed_count, 1)
+        self.assertIsNone(container._current_scope.get())
 
     def test_callable_instance_with_slots_allowed_as_scoped(self) -> None:
         class SlottedCallable:
@@ -1516,6 +1517,199 @@ class CaptiveDependencyAndCircularScopeTest(unittest.TestCase):
         self.assertEqual(second, {"n": 2})
         self.assertIsNot(first, second)
         container.close()
+
+    def test_generator_exit_is_not_suppressed_by_generator_factory(
+        self,
+    ) -> None:
+        events: list[str] = []
+
+        def make_uow() -> Iterator[str]:
+            try:
+                yield "uow"
+                events.append("uow:commit")
+            except BaseException:
+                events.append("uow:rollback")
+                raise
+            finally:
+                events.append("uow:close")
+
+        def make_res2() -> Iterator[str]:
+            try:
+                yield "res2"
+            finally:
+                events.append("res2:close")
+
+        container = PyDit()
+        container.add_factory(make_uow, token="uow", lifetime="scoped")
+        container.add_factory(make_res2, token="res2", lifetime="scoped")
+
+        def user_gen() -> Iterator[str]:
+            with container.scope():
+                container.get_value(token="uow")
+                container.get_value(token="res2")
+                yield "suspended"
+            events.append("AFTER_WITH_SHOULD_NOT_RUN")
+
+        g = user_gen()
+        self.assertEqual(next(g), "suspended")
+        g.close()
+
+        self.assertNotIn("uow:commit", events)
+        self.assertNotIn("AFTER_WITH_SHOULD_NOT_RUN", events)
+        self.assertEqual(events, ["res2:close", "uow:rollback", "uow:close"])
+
+    def test_cross_thread_scope_close_restores_entering_thread_context(
+        self,
+    ) -> None:
+        class Service:
+            pass
+
+        container = PyDit()
+        container.add_dependency(Service, lifetime="scoped")
+
+        # Top-level scope closed from another thread.
+        top_scope = container.scope()
+        with top_scope:
+            _ = container.get_value(Service)
+            t = threading.Thread(target=top_scope.close)
+            t.start()
+            t.join(timeout=5)
+        self.assertIsNone(container._current_scope.get())
+        with container.scope():
+            self.assertIsInstance(container.get_value(Service), Service)
+
+        # Nested scope closed from another thread restores outer scope.
+        with container.scope(overrides={"stage": "outer"}) as outer:
+            inner = container.scope(overrides={"stage": "inner"})
+            with inner:
+                t = threading.Thread(target=inner.close)
+                t.start()
+                t.join(timeout=5)
+            self.assertIs(container._current_scope.get(), outer)
+            self.assertEqual(container.get_value(token="stage"), "outer")
+        self.assertIsNone(container._current_scope.get())
+
+    def test_function_inject_and_non_callable_validate_override_lifetime(
+        self,
+    ) -> None:
+        class MySingleton:
+            pass
+
+        class TokenConsumer:
+            def __init__(
+                self,
+                s: MySingleton = FunctionInject(
+                    token="s", lifetime="transient"
+                ),
+            ) -> None:
+                self.s = s
+
+        class TypeConsumer:
+            def __init__(
+                self,
+                s: MySingleton = FunctionInject(lifetime="transient"),
+            ) -> None:
+                self.s = s
+
+        container = PyDit()
+        container.add_dependency(MySingleton, lifetime="singleton")
+        container.add_dependency(MySingleton, token="s", lifetime="singleton")
+        container.add_dependency({"k": "v"}, token="cfg", lifetime="transient")
+        container.add_dependency(TokenConsumer, token="tok_consumer")
+        container.add_dependency(TypeConsumer, token="type_consumer")
+
+        with container.scope(
+            overrides={
+                "s": MySingleton(),
+                MySingleton: MySingleton(),
+                "cfg": {"k": "override"},
+            }
+        ):
+            with self.assertRaises(LifetimeConflictException):
+                container.get_value(token="tok_consumer")
+            with self.assertRaises(LifetimeConflictException):
+                container.get_value(token="type_consumer")
+            with self.assertRaises(LifetimeConflictException):
+                container.get_value(token="cfg", lifetime="scoped")
+
+    def test_rollback_exception_propagates_with_original_context(self) -> None:
+        events: list[str] = []
+
+        class ResA:
+            pass
+
+        class ResB:
+            pass
+
+        class FailingRoot:
+            pass
+
+        def make_res_a() -> Iterator[ResA]:
+            events.append("a:open")
+            try:
+                yield ResA()
+            finally:
+                events.append("a:close")
+
+        def make_res_b() -> Iterator[ResB]:
+            events.append("b:open")
+            try:
+                yield ResB()
+            finally:
+                events.append("b:close")
+                raise ValueError("cleanup boom")
+
+        def make_root(
+            a: ResA = FunctionInject(),
+            b: ResB = FunctionInject(),
+        ) -> FailingRoot:
+            _ = a, b
+            raise RuntimeError("root boom")
+
+        container = PyDit()
+        container.add_factory(make_res_a, lifetime="transient")
+        container.add_factory(make_res_b, lifetime="transient")
+        container.add_factory(make_root, lifetime="singleton")
+
+        with self.assertRaises(ValueError) as ctx:
+            container.get_value(FailingRoot)
+
+        self.assertEqual(str(ctx.exception), "cleanup boom")
+        self.assertIsInstance(ctx.exception.__context__, RuntimeError)
+        self.assertEqual(str(ctx.exception.__context__), "root boom")
+        self.assertEqual(events, ["a:open", "b:open", "b:close", "a:close"])
+
+    def test_non_generator_closing_scope_during_build_raises_scope_closed(
+        self,
+    ) -> None:
+        holder: dict[str, Scope] = {}
+
+        class SelfClosingDep:
+            def __init__(self) -> None:
+                holder["scope"].close()
+
+        container = PyDit()
+        container.add_dependency(SelfClosingDep, lifetime="scoped")
+
+        with container.scope() as scope:
+            holder["scope"] = scope
+            with self.assertRaises(ScopeClosedException):
+                container.get_value(SelfClosingDep)
+
+        self.assertEqual(scope._scoped_instances, {})
+
+    def test_closing_outer_scope_inside_inner_restores_context_on_exit(
+        self,
+    ) -> None:
+        container = PyDit()
+        with container.scope(overrides={"stage": "outer"}) as outer:
+            with container.scope(overrides={"stage": "inner"}) as inner:
+                outer.close()
+                self.assertTrue(outer.is_closed)
+                self.assertIs(container._current_scope.get(), inner)
+            # After inner exits, outer is still current until outer's __exit__ runs.
+            self.assertIs(container._current_scope.get(), outer)
+        self.assertIsNone(container._current_scope.get())
 
 
 if __name__ == "__main__":

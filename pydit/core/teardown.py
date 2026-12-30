@@ -105,12 +105,19 @@ class TeardownStack:
             self._entries = [
                 entry for entry in self._entries if id(entry) not in target_ids
             ]
+        pending_raise = False
         for entry in reversed(removed):
-            try:
-                entry.exit_fn(exc_type, exc_val, exc_tb)
-            except BaseException as new_exc:
-                if exc_val is not None:
-                    _fix_exception_context(new_exc, exc_val)
+            if entry.is_async:
+                with self._lock:
+                    self._entries.append(entry)
+                raise RuntimeError(
+                    "Cannot synchronously close an async teardown resource."
+                )
+            exc_type, exc_val, exc_tb, pending_raise, _ = _invoke_sync_entry(
+                entry, exc_type, exc_val, exc_tb, pending_raise
+            )
+        if pending_raise and exc_val is not None:
+            raise exc_val
 
     def _pop_entry(self) -> TeardownEntry | None:
         with self._lock:

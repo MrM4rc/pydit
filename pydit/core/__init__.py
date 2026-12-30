@@ -290,7 +290,7 @@ def _generator_factory_cm(
         try:
             yield value
         except GeneratorExit:
-            return
+            raise
         except BaseException as exc:
             _throw_into_generator(gen, exc)
         else:
@@ -676,9 +676,7 @@ class PyDit:
         token: str | None,
         requested: Lifetime,
     ) -> None:
-        existing = self._dep_resolver._lookup_dependency(type_, token)
-        if existing is not None:
-            resolve_effective_lifetime(existing.lifetime, requested)
+        self._dep_resolver.validate_override_lifetime(type_, token, requested)
 
     def _get_value_in_scope(
         self,
