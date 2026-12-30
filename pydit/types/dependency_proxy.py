@@ -98,6 +98,23 @@ class DependencyProxy:
     ) -> Any:
         return self._get_real_dependency().__exit__(exc_type, exc_val, exc_tb)
 
+    def __aenter__(self) -> Any:
+        return self._get_real_dependency().__aenter__()
+
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> Any:
+        return self._get_real_dependency().__aexit__(exc_type, exc_val, exc_tb)
+
+    def __aiter__(self) -> Any:
+        return aiter(self._get_real_dependency())
+
+    def __anext__(self) -> Any:
+        return anext(self._get_real_dependency())
+
     def _get_real_dependency(self) -> Any:
         seen: set[int] = {id(self)}
         value = object.__getattribute__(self, "_pydit_value")

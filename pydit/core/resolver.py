@@ -16,6 +16,9 @@ from pydit.core.lifetimes import (
 )
 from pydit.core.registry import DependencyRegistry
 from pydit.core.signature import are_method_signatures_compatible
+from pydit.exceptions.async_dependency_in_sync_context import (
+    AsyncDependencyInSyncContextException,
+)
 from pydit.exceptions.captive_dependency import CaptiveDependencyException
 from pydit.exceptions.dependency_not_found import PyDitDependencyNotFoundException
 from pydit.exceptions.lifetime_conflict import LifetimeConflictException
@@ -65,6 +68,26 @@ class PlanContext:
         default_factory=dict
     )
     root_node: ResolvedNode | None = None
+    allow_async: bool = False
+    scope_supports_async_teardown: bool = False
+
+
+def node_graph_has_async(root: ResolvedNode) -> bool:
+    """Return True if any non-override, non-default node in the graph is async."""
+    seen: set[int] = set()
+    stack: list[ResolvedNode] = [root]
+    while stack:
+        node = stack.pop()
+        node_id = id(node)
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        if node.is_override or node.is_common_default:
+            continue
+        if node.dependency.is_async:
+            return True
+        stack.extend(node.parameters)
+    return False
 
 
 def _is_staticmethod(owner: Any, attr_name: str) -> bool:
@@ -84,6 +107,11 @@ def _validate_node_lifetime(
     effective_lifetime: Lifetime,
     plan_context: PlanContext,
 ) -> None:
+    if dependency.is_async and not plan_context.allow_async:
+        raise AsyncDependencyInSyncContextException(
+            f"Cannot resolve async factory '{dependency.token}' in a synchronous context. "
+            "Use 'await container.aget_value(...)' instead."
+        )
     if effective_lifetime is Lifetime.SCOPED and not callable(dependency.value):
         raise LifetimeConflictException(
             f"Non-callable dependency '{dependency.token}' cannot have lifetime='scoped'."
@@ -97,15 +125,30 @@ def _validate_node_lifetime(
             f"Cannot resolve scoped dependency '{dependency.token}' outside an active scope."
         )
     if (
+        effective_lifetime is Lifetime.SCOPED
+        and dependency.is_async
+        and dependency.is_generator
+        and not plan_context.scope_supports_async_teardown
+    ):
+        raise AsyncDependencyInSyncContextException(
+            f"Cannot resolve scoped async generator factory '{dependency.token}' "
+            "inside a synchronous scope. Use 'async with container.async_scope():' instead."
+        )
+    if (
         effective_lifetime is Lifetime.TRANSIENT
         and dependency.is_generator
         and not plan_context.in_singleton
-        and not plan_context.has_scope
     ):
-        raise NoActiveScopeException(
-            f"Cannot resolve transient generator dependency '{dependency.token}' "
-            "outside an active scope."
-        )
+        if not plan_context.has_scope:
+            raise NoActiveScopeException(
+                f"Cannot resolve transient generator dependency '{dependency.token}' "
+                "outside an active scope."
+            )
+        if dependency.is_async and not plan_context.scope_supports_async_teardown:
+            raise AsyncDependencyInSyncContextException(
+                f"Cannot resolve transient async generator factory '{dependency.token}' "
+                "inside a synchronous scope. Use 'async with container.async_scope():' instead."
+            )
 
 
 def _node_touches_scope(
@@ -320,6 +363,10 @@ class DependencyResolver:
             in_singleton=child_in_singleton,
             touched_scope=False,
             solved_nodes=plan_context.solved_nodes,
+            allow_async=plan_context.allow_async,
+            scope_supports_async_teardown=(
+                plan_context.scope_supports_async_teardown
+            ),
         )
 
     def _resolve_signature_nodes(

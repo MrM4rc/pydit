@@ -29,38 +29,47 @@ def _unwrap_partial(factory: Callable[..., Any]) -> Any:
     return target
 
 
-def _is_async_callable(factory: Callable[..., Any]) -> bool:
-    """Return True for coroutine functions, async generators, or async __call__ objects."""
+def _matches_callable_kind(
+    factory: Callable[..., Any],
+    predicate: Callable[[Any], bool],
+) -> bool:
+    """Check predicate on a partial-unwrapped callable or its non-class ``__call__``.
+
+    Does not unwrap ``__wrapped__`` so context manager decorators are not
+    misclassified as generator factories.
+    """
     target = _unwrap_partial(factory)
-    if inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target):
+    if predicate(target):
         return True
     if not inspect.isclass(target):
         call_method = getattr(target, "__call__", None)
-        return inspect.iscoroutinefunction(call_method) or inspect.isasyncgenfunction(
-            call_method
-        )
+        return predicate(call_method)
     return False
+
+
+def _is_async_generator_callable(factory: Callable[..., Any]) -> bool:
+    """Return True for async generator functions or async generator ``__call__`` objects."""
+    return _matches_callable_kind(factory, inspect.isasyncgenfunction)
+
+
+def _is_coroutine_factory_callable(factory: Callable[..., Any]) -> bool:
+    """Return True for coroutine functions or coroutine ``__call__`` objects."""
+    return _matches_callable_kind(factory, inspect.iscoroutinefunction)
 
 
 def _is_sync_generator_callable(factory: Callable[..., Any]) -> bool:
-    """Return True for sync generator functions or generator __call__ objects.
-
-    Does not unwrap ``__wrapped__`` so ``@contextlib.contextmanager`` wrappers
-    are not misclassified as generator factories.
-    """
-    target = _unwrap_partial(factory)
-    if inspect.isgeneratorfunction(target):
-        return True
-    if not inspect.isclass(target):
-        call_method = getattr(target, "__call__", None)
-        return inspect.isgeneratorfunction(call_method)
-    return False
+    """Return True for sync generator functions or generator ``__call__`` objects."""
+    return _matches_callable_kind(factory, inspect.isgeneratorfunction)
 
 
-def _unwrap_generator_return_type(return_type: Any) -> Any:
-    """Extract yielded type T from Iterator[T] or Generator[T, ...]."""
-    origin = get_origin(return_type)
-    if origin in (collections.abc.Iterator, collections.abc.Generator):
+def _unwrap_generator_return_type(return_type: Any, *, is_async: bool) -> Any:
+    """Extract yielded type T from (Async)Iterator[T] or (Async)Generator[T, ...]."""
+    expected_origins = (
+        (collections.abc.AsyncIterator, collections.abc.AsyncGenerator)
+        if is_async
+        else (collections.abc.Iterator, collections.abc.Generator)
+    )
+    if get_origin(return_type) in expected_origins:
         args = get_args(return_type)
         if not args:
             return None
@@ -75,12 +84,16 @@ def _extract_factory_return_type(
     factory: Callable[..., Any],
     *,
     is_generator: bool = False,
+    is_async: bool = False,
 ) -> Any:
     """Extract a concrete or abstract return type annotation from a factory."""
     target = _unwrap_partial(factory)
     if not inspect.isclass(target) and hasattr(target, "__wrapped__"):
         unwrapped = _unwrap_partial(inspect.unwrap(target))
-        if is_generator or not inspect.isgeneratorfunction(unwrapped):
+        if is_generator or (
+            not inspect.isgeneratorfunction(unwrapped)
+            and not inspect.isasyncgenfunction(unwrapped)
+        ):
             target = unwrapped
 
     if inspect.isfunction(target) or inspect.ismethod(target):
@@ -95,7 +108,7 @@ def _extract_factory_return_type(
         return None
 
     if is_generator:
-        return_type = _unwrap_generator_return_type(return_type)
+        return_type = _unwrap_generator_return_type(return_type, is_async=is_async)
         if return_type is None or return_type is type(None) or return_type is Any:
             return None
 
@@ -151,14 +164,13 @@ class DependencyRegistry:
         normalized_lifetime = normalize_lifetime(lifetime)
         if not callable(factory):
             raise InvalidFactoryException("Factory must be callable.")
-        if _is_async_callable(factory):
-            raise InvalidFactoryException(
-                "Async factory functions are not supported."
-            )
 
-        is_generator = _is_sync_generator_callable(factory)
+        is_async_gen = _is_async_generator_callable(factory)
+        is_sync_gen = (not is_async_gen) and _is_sync_generator_callable(factory)
+        is_generator = is_async_gen or is_sync_gen
+        is_async = is_async_gen or _is_coroutine_factory_callable(factory)
         return_type = _extract_factory_return_type(
-            factory, is_generator=is_generator
+            factory, is_generator=is_generator, is_async=is_async
         )
         has_indexable_return = (
             return_type is not None
@@ -181,6 +193,7 @@ class DependencyRegistry:
             return_type=return_type,
             lifetime=normalized_lifetime,
             is_generator=is_generator,
+            is_async=is_async,
         )
 
         # Pop before re-inserting so re-registered tokens stay newest in iteration order.

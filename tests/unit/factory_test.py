@@ -9,7 +9,13 @@ from typing_extensions import override
 import unittest
 from uuid import uuid4
 
-from pydit import FunctionInject, PyDit, default_container, injectable_factory
+from pydit import (
+    AsyncDependencyInSyncContextException,
+    FunctionInject,
+    PyDit,
+    default_container,
+    injectable_factory,
+)
 from pydit.exceptions.circular_factory_dependency import (
     CircularFactoryDependencyException,
 )
@@ -311,8 +317,9 @@ class FactoryTest(unittest.TestCase):
         async def async_factory() -> dict[str, str]:
             return {"ok": "no"}
 
-        with self.assertRaises(InvalidFactoryException):
-            self.container.add_factory(async_factory, token="async_bad")
+        self.container.add_factory(async_factory, token="async_bad")
+        with self.assertRaises(AsyncDependencyInSyncContextException):
+            self.container.get_value(token="async_bad")
 
         def missing_return():
             return 42
@@ -782,12 +789,12 @@ class FactoryTest(unittest.TestCase):
         product = self.container.get_value(Product)
         self.assertEqual(product.label, "item:v1")
 
-    def test_should_reject_async_callable_objects_partials_and_generators(
+    def test_should_register_async_callable_objects_partials_and_generators(
         self,
     ) -> None:
         class AsyncCallableFactory:
             async def __call__(self) -> dict[str, str]:
-                return {"ok": "no"}
+                return {"ok": "yes"}
 
         async def async_fn(prefix: str) -> dict[str, str]:
             return {"prefix": prefix}
@@ -795,16 +802,16 @@ class FactoryTest(unittest.TestCase):
         async def async_gen() -> AsyncIterator[int]:
             yield 1
 
-        with self.assertRaises(InvalidFactoryException):
-            self.container.add_factory(AsyncCallableFactory(), token="async_obj")
-        with self.assertRaises(InvalidFactoryException):
-            self.container.add_factory(partial(async_fn, "p"), token="async_partial")
-        with self.assertRaises(InvalidFactoryException):
-            self.container.add_factory(
-                partial(AsyncCallableFactory()), token="async_obj_partial"
-            )
-        with self.assertRaises(InvalidFactoryException):
-            self.container.add_factory(async_gen, token="async_gen")
+        self.container.add_factory(AsyncCallableFactory(), token="async_obj")
+        self.container.add_factory(partial(async_fn, "p"), token="async_partial")
+        self.container.add_factory(
+            partial(AsyncCallableFactory()), token="async_obj_partial"
+        )
+        self.container.add_factory(async_gen, token="async_gen")
+
+        for tok in ("async_obj", "async_partial", "async_obj_partial", "async_gen"):
+            with self.assertRaises(AsyncDependencyInSyncContextException):
+                self.container.get_value(token=tok)
 
     def test_should_reject_unindexable_builtin_or_typing_bases_without_token(
         self,
@@ -962,14 +969,14 @@ class FactoryTest(unittest.TestCase):
         def make_service() -> Service:
             return Service()
 
-        async def invalid_async_factory() -> Service:
+        def missing_return_factory():
             return Service()
 
         self.container.add_factory(make_service, token="svc")
         cached = self.container.get_value(token="svc", singleton=True)
 
         with self.assertRaises(InvalidFactoryException):
-            self.container.add_factory(invalid_async_factory, token="svc")
+            self.container.add_factory(missing_return_factory)
         with self.assertRaises(InvalidFactoryException):
             self.container.add_factory(cast(Any, "not_callable"), token="svc")
 

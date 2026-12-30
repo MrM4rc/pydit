@@ -38,6 +38,7 @@ class Dependency:
     return_type: Any = None
     lifetime: Lifetime = Lifetime.TRANSIENT
     is_generator: bool = False
+    is_async: bool = False
     requested_lifetime: InitVar[Lifetime | LifetimeLiteral | None] = None
     __pydit_meta__: dict[str, Any] = field(default_factory=dict)
 

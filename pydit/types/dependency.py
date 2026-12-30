@@ -24,3 +24,4 @@ class IDependency(Protocol):
     return_type: Any
     lifetime: Lifetime
     is_generator: bool
+    is_async: bool

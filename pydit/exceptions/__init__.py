@@ -1,3 +1,6 @@
+from pydit.exceptions.async_dependency_in_sync_context import (
+    AsyncDependencyInSyncContextException,
+)
 from pydit.exceptions.cant_set_dependency_property import (
     CantSetDependencyPropertyException,
 )
@@ -28,4 +31,5 @@ __all__ = [
     "ScopeClosedException",
     "CaptiveDependencyException",
     "LifetimeConflictException",
+    "AsyncDependencyInSyncContextException",
 ]

@@ -1,5 +1,5 @@
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from contextvars import ContextVar, Token
 import functools
 import inspect
@@ -15,7 +15,13 @@ from typing import (
     overload,
 )
 
+from pydit.core.async_lock import PerKeyAsyncLock
 from pydit.core.dependencies import is_dependency_parameter
+from pydit.core.factories import (
+    async_generator_factory_cm,
+    generator_factory_cm,
+    invoke_factory,
+)
 from pydit.core.lifetimes import (
     Lifetime,
     LifetimeLiteral,
@@ -29,10 +35,14 @@ from pydit.core.resolver import (
     DependencyResolver,
     PlanContext,
     ResolvedNode,
+    node_graph_has_async,
 )
 from pydit.core.scanner import scan_packages
-from pydit.core.scope import Scope
+from pydit.core.scope import AsyncScope, BaseScope, Scope
 from pydit.core.teardown import TeardownEntry, TeardownStack
+from pydit.exceptions.async_dependency_in_sync_context import (
+    AsyncDependencyInSyncContextException,
+)
 from pydit.exceptions.circular_factory_dependency import (
     CircularFactoryDependencyException,
 )
@@ -228,77 +238,6 @@ def _wrap_injected_function(
     return sync_wrapper
 
 
-def _invoke_factory(
-    factory: Callable[..., Any], resolved_args: Sequence[Any]
-) -> Any:
-    """Invoke a factory callable, binding positional and keyword-only parameters."""
-    call_args: list[Any] = []
-    call_kwargs: dict[str, Any] = {}
-
-    parameters = [
-        param
-        for param in get_signature_safe(factory).parameters.values()
-        if param.kind
-        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-    ]
-
-    for param, arg in zip(parameters, resolved_args, strict=True):
-        if param.kind == inspect.Parameter.KEYWORD_ONLY:
-            call_kwargs[param.name] = arg
-        else:
-            call_args.append(arg)
-
-    return factory(*call_args, **call_kwargs)
-
-
-def _advance_generator_after_normal_exit(gen: Any) -> None:
-    try:
-        next(gen)
-    except StopIteration:
-        return
-    raise InvalidFactoryException("Generator factory must yield exactly once.")
-
-
-def _throw_into_generator(gen: Any, exc: BaseException) -> None:
-    try:
-        gen.throw(exc)
-    except StopIteration as stop_exc:
-        if stop_exc is exc:
-            raise
-        return
-    raise InvalidFactoryException("Generator factory must yield exactly once.")
-
-
-@contextmanager
-def _generator_factory_cm(
-    factory: Callable[..., Any],
-    resolved_args: Sequence[Any],
-) -> Iterator[Any]:
-    """Wrap a sync generator factory with contextlib.contextmanager semantics."""
-    gen = _invoke_factory(factory, resolved_args)
-    if not inspect.isgenerator(gen):
-        raise InvalidFactoryException(
-            "Generator factory did not return a generator object."
-        )
-    try:
-        try:
-            value = next(gen)
-        except StopIteration as exc:
-            raise InvalidFactoryException(
-                "Generator factory did not yield a value."
-            ) from exc
-        try:
-            yield value
-        except GeneratorExit:
-            raise
-        except BaseException as exc:
-            _throw_into_generator(gen, exc)
-        else:
-            _advance_generator_after_normal_exit(gen)
-    finally:
-        gen.close()
-
-
 class PyDit:
     """Isolated dependency injection container."""
 
@@ -306,9 +245,11 @@ class PyDit:
         self._registry = DependencyRegistry()
         self._dep_resolver = DependencyResolver(self._registry, logger=logger)
         self._singleton_instances: dict[Any, Any] = {}
+        self._async_singleton_keys: set[Any] = set()
         self._singleton_lock = threading.RLock()
+        self._async_singleton_locks = PerKeyAsyncLock()
         self._teardown_stack = TeardownStack()
-        self._current_scope: ContextVar[Scope | None] = ContextVar(
+        self._current_scope: ContextVar[BaseScope | None] = ContextVar(
             f"pydit_current_scope_{id(self)}", default=None
         )
 
@@ -323,15 +264,36 @@ class PyDit:
     ) -> bool:
         return self._close_singletons(exc_type, exc_val, exc_tb)
 
+    async def __aenter__(self) -> "PyDit":
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool:
+        return await self._aclose_singletons(exc_type, exc_val, exc_tb)
+
     def scope(
         self, overrides: Mapping[type[Any] | str, Any] | None = None
     ) -> Scope:
         """Create a new isolated scope bound to this container instance."""
         return Scope(self, overrides=overrides)
 
+    def async_scope(
+        self, overrides: Mapping[type[Any] | str, Any] | None = None
+    ) -> AsyncScope:
+        """Create a new isolated async scope bound to this container instance."""
+        return AsyncScope(self, overrides=overrides)
+
     def close(self) -> None:
         """Execute singleton teardowns in LIFO order and clear cached singletons."""
         self._close_singletons(None, None, None)
+
+    async def aclose(self) -> None:
+        """Execute sync and async singleton teardowns in LIFO order and clear cache."""
+        await self._aclose_singletons(None, None, None)
 
     def _close_singletons(
         self,
@@ -340,10 +302,30 @@ class PyDit:
         exc_tb: TracebackType | None,
     ) -> bool:
         with self._singleton_lock:
+            if self._teardown_stack.has_async_entries():
+                raise AsyncDependencyInSyncContextException(
+                    "Cannot synchronously close container with pending async teardown resources. "
+                    "Use 'await container.aclose()' instead."
+                )
             try:
                 return self._teardown_stack.close(exc_type, exc_val, exc_tb)
             finally:
                 self._singleton_instances.clear()
+                self._async_singleton_keys.clear()
+
+    async def _aclose_singletons(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool:
+        try:
+            return await self._teardown_stack.aclose(exc_type, exc_val, exc_tb)
+        finally:
+            with self._singleton_lock:
+                if len(self._teardown_stack) == 0:
+                    self._singleton_instances.clear()
+                    self._async_singleton_keys.clear()
 
     def disable_logging(self) -> None:
         """Disable logging for this container instance only."""
@@ -352,11 +334,17 @@ class PyDit:
     def clear(self) -> None:
         """Close pending teardowns, then clear registry and cached singletons."""
         with self._singleton_lock:
+            if self._teardown_stack.has_async_entries():
+                raise AsyncDependencyInSyncContextException(
+                    "Cannot synchronously clear container with pending async teardown resources. "
+                    "Call 'await container.aclose()' before 'container.clear()'."
+                )
             try:
                 self._teardown_stack.close()
             finally:
                 self._registry.clear()
                 self._singleton_instances.clear()
+                self._async_singleton_keys.clear()
 
     def _register_dependency(
         self,
@@ -374,9 +362,9 @@ class PyDit:
             resolved_token = self._registry.resolve_token(value, token)
             existing = self._registry.get_by_token(resolved_token)
             if existing is not None:
-                self._singleton_instances.pop(
-                    self._get_singleton_key(existing), None
-                )
+                singleton_key = self._get_singleton_key(existing)
+                self._singleton_instances.pop(singleton_key, None)
+                self._async_singleton_keys.discard(singleton_key)
             return self._registry.register(
                 value, token=token, lifetime=normalized_lifetime
             )
@@ -396,9 +384,9 @@ class PyDit:
                 factory, token=token, lifetime=normalized_lifetime
             )
             if existing is not None:
-                self._singleton_instances.pop(
-                    self._get_singleton_key(existing), None
-                )
+                singleton_key = self._get_singleton_key(existing)
+                self._singleton_instances.pop(singleton_key, None)
+                self._async_singleton_keys.discard(singleton_key)
             return dependency
 
     def add_dependency(
@@ -670,6 +658,25 @@ class PyDit:
             target_scope=None,
         )
 
+    async def aget_value(
+        self,
+        type_: type[R] | Callable[..., Any] | None = None,
+        token: str | None = None,
+        singleton: bool = False,
+        lifetime: Lifetime | LifetimeLiteral | None = None,
+    ) -> R:
+        """Asynchronously resolve and instantiate a dependency from this container."""
+        return cast(
+            R,
+            await self._aget_value_in_scope(
+                type_=type_,
+                token=token,
+                singleton=singleton,
+                lifetime=lifetime,
+                target_scope=None,
+            ),
+        )
+
     def _validate_override_lifetime(
         self,
         type_: Any,
@@ -685,7 +692,7 @@ class PyDit:
         token: str | None,
         singleton: bool,
         lifetime: Lifetime | LifetimeLiteral | None,
-        target_scope: Scope | None,
+        target_scope: BaseScope | None,
         return_scope_info: bool = False,
     ) -> Any:
         requested = resolve_call_site_lifetime(lifetime, singleton)
@@ -694,7 +701,7 @@ class PyDit:
         if active_scope is not None and active_scope.is_closed:
             raise ScopeClosedException()
 
-        rebind_token: Token[Scope | None] | None = None
+        rebind_token: Token[BaseScope | None] | None = None
         if target_scope is not None and prev_scope is not target_scope:
             rebind_token = self._current_scope.set(target_scope)
 
@@ -718,7 +725,7 @@ class PyDit:
         type_: Any,
         token: str | None,
         requested: Lifetime | None,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
     ) -> tuple[Any, bool]:
         if active_scope is not None:
             has_override, override_value = active_scope.lookup_override(
@@ -730,6 +737,11 @@ class PyDit:
                 return override_value, True
 
         dependency = self._dep_resolver.lookup(type_, token)
+        if dependency.is_async:
+            raise AsyncDependencyInSyncContextException(
+                f"Cannot resolve async factory '{dependency.token}' in a synchronous context. "
+                "Use 'await container.aget_value(...)' instead."
+            )
         effective = resolve_effective_lifetime(dependency.lifetime, requested)
         if effective is Lifetime.SCOPED and not callable(dependency.value):
             raise LifetimeConflictException(
@@ -755,10 +767,15 @@ class PyDit:
         self,
         dependency: IDependency,
         requested: Lifetime | None,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
     ) -> tuple[Any, bool]:
         with self._singleton_lock:
             singleton_key = self._get_singleton_key(dependency)
+            if singleton_key in self._async_singleton_keys:
+                raise AsyncDependencyInSyncContextException(
+                    f"Cannot resolve async singleton '{dependency.token}' "
+                    "in a synchronous context. Use 'await container.aget_value(...)' instead."
+                )
             if singleton_key in self._singleton_instances:
                 return self._singleton_instances[singleton_key], False
             value, _ = self._build_root_plan(
@@ -770,17 +787,21 @@ class PyDit:
         self,
         dependency: IDependency,
         requested: Lifetime | None,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
     ) -> tuple[Any, bool]:
         if active_scope is None:
             raise NoActiveScopeException(
                 f"Cannot resolve scoped dependency '{dependency.token}' "
                 "outside an active scope."
             )
+        scoped_key = self._get_scoped_key(dependency)
         with active_scope._lock:
-            found, cached = active_scope._get_cached(
-                self._get_scoped_key(dependency)
-            )
+            if active_scope._has_async_cached_key(scoped_key):
+                raise AsyncDependencyInSyncContextException(
+                    f"Cannot resolve async scoped dependency '{dependency.token}' "
+                    "in a synchronous context. Use 'await container.aget_value(...)' instead."
+                )
+            found, cached = active_scope._get_cached(scoped_key)
             if found:
                 return cached, True
             return self._build_root_plan(dependency, requested, active_scope)
@@ -789,7 +810,7 @@ class PyDit:
         self,
         dependency: IDependency,
         requested: Lifetime | None,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
     ) -> tuple[Any, bool]:
         plan_ctx = PlanContext(
             override_lookup=(
@@ -799,6 +820,12 @@ class PyDit:
             ),
             has_scope=active_scope is not None,
             in_singleton=False,
+            allow_async=False,
+            scope_supports_async_teardown=(
+                active_scope.supports_async_teardown
+                if active_scope is not None
+                else False
+            ),
         )
         self._dep_resolver.resolve_dependency(
             dependency,
@@ -812,7 +839,7 @@ class PyDit:
     def _instantiate_node(
         self,
         node: ResolvedNode,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
         solved_klasses: dict[Any, Any],
         pending_singleton_teardowns: list[TeardownEntry] | None = None,
     ) -> Any:
@@ -841,12 +868,17 @@ class PyDit:
     def _instantiate_singleton_node(
         self,
         node: ResolvedNode,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
         solved_klasses: dict[Any, Any],
     ) -> Any:
         singleton_key = self._get_singleton_key(node.dependency)
         scoped_key = self._get_scoped_key(node.dependency)
         with self._singleton_lock:
+            if singleton_key in self._async_singleton_keys:
+                raise AsyncDependencyInSyncContextException(
+                    f"Cannot resolve async singleton '{node.dependency.token}' "
+                    "in a synchronous context. Use 'await container.aget_value(...)' instead."
+                )
             if singleton_key in self._singleton_instances:
                 return self._singleton_instances[singleton_key]
             if scoped_key in solved_klasses:
@@ -870,7 +902,7 @@ class PyDit:
     def _instantiate_scoped_node(
         self,
         node: ResolvedNode,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
         solved_klasses: dict[Any, Any],
         pending_singleton_teardowns: list[TeardownEntry] | None = None,
     ) -> Any:
@@ -881,6 +913,11 @@ class PyDit:
             )
         scoped_key = self._get_scoped_key(node.dependency)
         with active_scope._lock:
+            if active_scope._has_async_cached_key(scoped_key):
+                raise AsyncDependencyInSyncContextException(
+                    f"Cannot resolve async scoped dependency '{node.dependency.token}' "
+                    "in a synchronous context. Use 'await container.aget_value(...)' instead."
+                )
             found, cached = active_scope._get_cached(scoped_key)
             if found:
                 return cached
@@ -898,7 +935,7 @@ class PyDit:
     def _instantiate_transient_node(
         self,
         node: ResolvedNode,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
         solved_klasses: dict[Any, Any],
         pending_singleton_teardowns: list[TeardownEntry] | None = None,
     ) -> Any:
@@ -917,11 +954,11 @@ class PyDit:
     def _build_and_populate_node(
         self,
         node: ResolvedNode,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
         solved_klasses: dict[Any, Any],
         *,
         singleton_key: Any,
-        cache_scope: Scope | None,
+        cache_scope: BaseScope | None,
         pending_singleton_teardowns: list[TeardownEntry] | None = None,
     ) -> Any:
         if node.dependency.is_factory:
@@ -945,7 +982,7 @@ class PyDit:
     def _register_factory_teardown(
         self,
         node: ResolvedNode,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
         cm: AbstractContextManager[Any],
         pending_singleton_teardowns: list[TeardownEntry] | None,
     ) -> None:
@@ -959,7 +996,7 @@ class PyDit:
                 ):
                     pending_singleton_teardowns.append(entry)
                 return
-            if active_scope is None:
+            if not isinstance(active_scope, (Scope, AsyncScope)):
                 raise NoActiveScopeException(
                     f"Cannot register teardown for '{node.dependency.token}' "
                     "outside an active scope."
@@ -972,11 +1009,11 @@ class PyDit:
     def _build_factory_node(
         self,
         node: ResolvedNode,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
         solved_klasses: dict[Any, Any],
         *,
         singleton_key: Any,
-        cache_scope: Scope | None,
+        cache_scope: BaseScope | None,
         pending_singleton_teardowns: list[TeardownEntry] | None = None,
     ) -> Any:
         dependency = node.dependency
@@ -996,10 +1033,10 @@ class PyDit:
             ]
             cm: AbstractContextManager[Any] | None = None
             if dependency.is_generator:
-                cm = _generator_factory_cm(dependency.value, solved_params)
+                cm = generator_factory_cm(dependency.value, solved_params)
                 solved = cm.__enter__()
             else:
-                solved = _invoke_factory(dependency.value, solved_params)
+                solved = invoke_factory(dependency.value, solved_params)
 
             if _creates_proxy_cycle(placeholder, solved):
                 cycle_exc = CircularFactoryDependencyException(dependency.token)
@@ -1026,11 +1063,11 @@ class PyDit:
     def _build_class_or_function_node(
         self,
         node: ResolvedNode,
-        active_scope: Scope | None,
+        active_scope: BaseScope | None,
         solved_klasses: dict[Any, Any],
         *,
         singleton_key: Any,
-        cache_scope: Scope | None,
+        cache_scope: BaseScope | None,
         pending_singleton_teardowns: list[TeardownEntry] | None = None,
     ) -> Any:
         dependency = node.dependency
@@ -1068,6 +1105,575 @@ class PyDit:
                 self._singleton_instances[singleton_key] = solved
             if cache_scope is not None:
                 cache_scope._set_cached(scoped_key, solved)
+        finally:
+            solved_klasses.pop(scoped_key, None)
+
+        return solved
+
+    async def _aget_value_in_scope(
+        self,
+        *,
+        type_: type[R] | Callable[..., Any] | None,
+        token: str | None,
+        singleton: bool,
+        lifetime: Lifetime | LifetimeLiteral | None,
+        target_scope: BaseScope | None,
+        return_scope_info: bool = False,
+    ) -> Any:
+        requested = resolve_call_site_lifetime(lifetime, singleton)
+        prev_scope = self._current_scope.get()
+        active_scope = target_scope if target_scope is not None else prev_scope
+        if active_scope is not None and active_scope.is_closed:
+            raise ScopeClosedException()
+
+        rebind_token: Token[BaseScope | None] | None = None
+        if target_scope is not None and prev_scope is not target_scope:
+            rebind_token = self._current_scope.set(target_scope)
+
+        try:
+            result, touched = await self._aresolve_root_value(
+                type_=type_,
+                token=token,
+                requested=requested,
+                active_scope=active_scope,
+            )
+            if return_scope_info:
+                return result, touched
+            return result
+        finally:
+            if rebind_token is not None:
+                self._current_scope.reset(rebind_token)
+
+    async def _aresolve_root_value(
+        self,
+        *,
+        type_: Any,
+        token: str | None,
+        requested: Lifetime | None,
+        active_scope: BaseScope | None,
+    ) -> tuple[Any, bool]:
+        if active_scope is not None:
+            has_override, override_value = active_scope.lookup_override(
+                type_, token
+            )
+            if has_override:
+                if requested is not None:
+                    self._validate_override_lifetime(type_, token, requested)
+                return override_value, True
+
+        dependency = self._dep_resolver.lookup(type_, token)
+        effective = resolve_effective_lifetime(dependency.lifetime, requested)
+        if effective is Lifetime.SCOPED and not callable(dependency.value):
+            raise LifetimeConflictException(
+                f"Non-callable dependency '{dependency.token}' cannot have lifetime='scoped'."
+            )
+
+        if effective is Lifetime.SINGLETON:
+            return await self._aresolve_root_singleton(
+                dependency, requested, active_scope
+            )
+        if effective is Lifetime.SCOPED:
+            return await self._aresolve_root_scoped(
+                dependency, requested, active_scope
+            )
+        if dependency.is_generator:
+            if active_scope is None:
+                raise NoActiveScopeException(
+                    f"Cannot resolve transient generator dependency '{dependency.token}' "
+                    "outside an active scope."
+                )
+            if dependency.is_async and not active_scope.supports_async_teardown:
+                raise AsyncDependencyInSyncContextException(
+                    f"Cannot resolve async generator factory '{dependency.token}' "
+                    "inside a synchronous scope. Use 'async with container.async_scope():' instead."
+                )
+        return await self._abuild_root_plan(
+            dependency, requested, active_scope
+        )
+
+    async def _aresolve_root_singleton(
+        self,
+        dependency: IDependency,
+        requested: Lifetime | None,
+        active_scope: BaseScope | None,
+    ) -> tuple[Any, bool]:
+        singleton_key = self._get_singleton_key(dependency)
+        with self._singleton_lock:
+            if singleton_key in self._singleton_instances:
+                return self._singleton_instances[singleton_key], False
+        value, _ = await self._abuild_root_plan(
+            dependency, requested, active_scope
+        )
+        return value, False
+
+    async def _aresolve_root_scoped(
+        self,
+        dependency: IDependency,
+        requested: Lifetime | None,
+        active_scope: BaseScope | None,
+    ) -> tuple[Any, bool]:
+        if active_scope is None:
+            raise NoActiveScopeException(
+                f"Cannot resolve scoped dependency '{dependency.token}' "
+                "outside an active scope."
+            )
+        scoped_key = self._get_scoped_key(dependency)
+        with active_scope._lock:
+            found, cached = active_scope._get_cached(scoped_key)
+            if found:
+                return cached, True
+        return await self._abuild_root_plan(
+            dependency, requested, active_scope
+        )
+
+    async def _abuild_root_plan(
+        self,
+        dependency: IDependency,
+        requested: Lifetime | None,
+        active_scope: BaseScope | None,
+    ) -> tuple[Any, bool]:
+        plan_ctx = PlanContext(
+            override_lookup=(
+                active_scope.lookup_override
+                if active_scope is not None
+                else None
+            ),
+            has_scope=active_scope is not None,
+            in_singleton=False,
+            allow_async=True,
+            scope_supports_async_teardown=(
+                active_scope.supports_async_teardown
+                if active_scope is not None
+                else False
+            ),
+        )
+        self._dep_resolver.resolve_dependency(
+            dependency,
+            requested_lifetime=requested,
+            plan_context=plan_ctx,
+        )
+        assert plan_ctx.root_node is not None
+        value = await self._ainstantiate_node(
+            plan_ctx.root_node, active_scope, {}
+        )
+        return value, plan_ctx.touched_scope
+
+    async def _ainstantiate_node(
+        self,
+        node: ResolvedNode,
+        active_scope: BaseScope | None,
+        solved_klasses: dict[Any, Any],
+        pending_singleton_teardowns: list[TeardownEntry] | None = None,
+    ) -> Any:
+        if node.is_override or node.is_common_default:
+            return node.dependency.value
+
+        if not callable(node.dependency.value):
+            if node.effective_lifetime is Lifetime.SINGLETON:
+                with self._singleton_lock:
+                    key = self._get_singleton_key(node.dependency)
+                    self._singleton_instances[key] = node.dependency.value
+            return node.dependency.value
+
+        if node.effective_lifetime is Lifetime.SINGLETON:
+            return await self._ainstantiate_singleton_node(
+                node, active_scope, solved_klasses
+            )
+        if node.effective_lifetime is Lifetime.SCOPED:
+            return await self._ainstantiate_scoped_node(
+                node, active_scope, solved_klasses, pending_singleton_teardowns
+            )
+        return await self._ainstantiate_transient_node(
+            node, active_scope, solved_klasses, pending_singleton_teardowns
+        )
+
+    async def _ainstantiate_singleton_node(
+        self,
+        node: ResolvedNode,
+        active_scope: BaseScope | None,
+        solved_klasses: dict[Any, Any],
+    ) -> Any:
+        singleton_key = self._get_singleton_key(node.dependency)
+        scoped_key = self._get_scoped_key(node.dependency)
+        with self._singleton_lock:
+            if singleton_key in self._singleton_instances:
+                return self._singleton_instances[singleton_key]
+        if scoped_key in solved_klasses:
+            return solved_klasses[scoped_key]
+        async with self._async_singleton_locks.acquire(singleton_key):
+            with self._singleton_lock:
+                if singleton_key in self._singleton_instances:
+                    return self._singleton_instances[singleton_key]
+            if scoped_key in solved_klasses:
+                return solved_klasses[scoped_key]
+            owned_teardowns: list[TeardownEntry] = []
+            try:
+                return await self._abuild_and_populate_node(
+                    node,
+                    active_scope,
+                    solved_klasses,
+                    singleton_key=singleton_key,
+                    cache_scope=None,
+                    pending_singleton_teardowns=owned_teardowns,
+                )
+            except BaseException as exc:
+                await self._teardown_stack.aremove_and_close(
+                    owned_teardowns, type(exc), exc, exc.__traceback__
+                )
+                raise
+
+    async def _ainstantiate_scoped_node(
+        self,
+        node: ResolvedNode,
+        active_scope: BaseScope | None,
+        solved_klasses: dict[Any, Any],
+        pending_singleton_teardowns: list[TeardownEntry] | None = None,
+    ) -> Any:
+        if active_scope is None:
+            raise NoActiveScopeException(
+                f"Cannot resolve scoped dependency '{node.dependency.token}' "
+                "outside an active scope."
+            )
+        scoped_key = self._get_scoped_key(node.dependency)
+        with active_scope._lock:
+            found, cached = active_scope._get_cached(scoped_key)
+            if found:
+                return cached
+        if scoped_key in solved_klasses:
+            return solved_klasses[scoped_key]
+        async with active_scope._async_locks.acquire(scoped_key):
+            with active_scope._lock:
+                found, cached = active_scope._get_cached(scoped_key)
+                if found:
+                    return cached
+            if scoped_key in solved_klasses:
+                return solved_klasses[scoped_key]
+            return await self._abuild_and_populate_node(
+                node,
+                active_scope,
+                solved_klasses,
+                singleton_key=None,
+                cache_scope=active_scope,
+                pending_singleton_teardowns=pending_singleton_teardowns,
+            )
+
+    async def _ainstantiate_transient_node(
+        self,
+        node: ResolvedNode,
+        active_scope: BaseScope | None,
+        solved_klasses: dict[Any, Any],
+        pending_singleton_teardowns: list[TeardownEntry] | None = None,
+    ) -> Any:
+        scoped_key = self._get_scoped_key(node.dependency)
+        if scoped_key in solved_klasses:
+            return solved_klasses[scoped_key]
+        return await self._abuild_and_populate_node(
+            node,
+            active_scope,
+            solved_klasses,
+            singleton_key=None,
+            cache_scope=None,
+            pending_singleton_teardowns=pending_singleton_teardowns,
+        )
+
+    async def _abuild_and_populate_node(
+        self,
+        node: ResolvedNode,
+        active_scope: BaseScope | None,
+        solved_klasses: dict[Any, Any],
+        *,
+        singleton_key: Any,
+        cache_scope: BaseScope | None,
+        pending_singleton_teardowns: list[TeardownEntry] | None = None,
+    ) -> Any:
+        if node.dependency.is_factory:
+            return await self._abuild_factory_node(
+                node,
+                active_scope,
+                solved_klasses,
+                singleton_key=singleton_key,
+                cache_scope=cache_scope,
+                pending_singleton_teardowns=pending_singleton_teardowns,
+            )
+        return await self._abuild_class_or_function_node(
+            node,
+            active_scope,
+            solved_klasses,
+            singleton_key=singleton_key,
+            cache_scope=cache_scope,
+            pending_singleton_teardowns=pending_singleton_teardowns,
+        )
+
+    async def _aclose_unregistered_factory_cm(
+        self,
+        *,
+        cm: AbstractContextManager[Any] | None,
+        acm: AbstractAsyncContextManager[Any] | None,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if acm is not None:
+            await acm.__aexit__(exc_type, exc_val, exc_tb)
+        elif cm is not None:
+            cm.__exit__(exc_type, exc_val, exc_tb)
+
+    async def _aregister_factory_teardown(
+        self,
+        node: ResolvedNode,
+        active_scope: BaseScope | None,
+        *,
+        cm: AbstractContextManager[Any] | None,
+        acm: AbstractAsyncContextManager[Any] | None,
+        pending_singleton_teardowns: list[TeardownEntry] | None,
+        singleton_key: Any = None,
+        singleton_value: Any = None,
+        is_async_graph: bool = False,
+    ) -> None:
+        try:
+            if node.effective_lifetime is Lifetime.SINGLETON or node.in_singleton:
+                with self._singleton_lock:
+                    if acm is not None:
+                        entry = self._teardown_stack.push_async(acm)
+                    else:
+                        assert cm is not None
+                        entry = self._teardown_stack.push_sync(cm)
+                    if singleton_key is not None:
+                        self._singleton_instances[singleton_key] = singleton_value
+                        if is_async_graph:
+                            self._async_singleton_keys.add(singleton_key)
+                    if (
+                        node.effective_lifetime is Lifetime.TRANSIENT
+                        and node.in_singleton
+                        and pending_singleton_teardowns is not None
+                    ):
+                        pending_singleton_teardowns.append(entry)
+                return
+            if acm is not None:
+                if not isinstance(active_scope, AsyncScope):
+                    raise AsyncDependencyInSyncContextException(
+                        f"Cannot register async teardown for '{node.dependency.token}' "
+                        "inside a synchronous scope. Use 'async with container.async_scope():' instead."
+                    )
+                active_scope._register_async_teardown(acm)
+                return
+            assert cm is not None
+            if not isinstance(active_scope, (Scope, AsyncScope)):
+                raise NoActiveScopeException(
+                    f"Cannot register teardown for '{node.dependency.token}' "
+                    "outside an active scope."
+                )
+            active_scope._register_teardown(cm)
+        except BaseException as exc:
+            await self._aclose_unregistered_factory_cm(
+                cm=cm,
+                acm=acm,
+                exc_type=type(exc),
+                exc_val=exc,
+                exc_tb=exc.__traceback__,
+            )
+            raise
+
+    async def _aregister_scoped_teardown_and_cache(
+        self,
+        *,
+        cache_scope: BaseScope,
+        scoped_key: Any,
+        solved: Any,
+        cm: AbstractContextManager[Any] | None,
+        acm: AbstractAsyncContextManager[Any] | None,
+        is_async_graph: bool,
+        token: str,
+    ) -> None:
+        try:
+            if isinstance(cache_scope, AsyncScope):
+                cache_scope._register_teardown_and_cache(
+                    scoped_key,
+                    solved,
+                    cm=cm,
+                    acm=acm,
+                    is_async_graph=is_async_graph,
+                )
+                return
+            if acm is not None:
+                raise AsyncDependencyInSyncContextException(
+                    f"Cannot register async teardown for '{token}' "
+                    "inside a synchronous scope. Use 'async with container.async_scope():' instead."
+                )
+            assert isinstance(cache_scope, Scope)
+            cache_scope._register_teardown_and_cache(
+                scoped_key,
+                solved,
+                cm=cm,
+                is_async_graph=is_async_graph,
+            )
+        except BaseException as exc:
+            await self._aclose_unregistered_factory_cm(
+                cm=cm,
+                acm=acm,
+                exc_type=type(exc),
+                exc_val=exc,
+                exc_tb=exc.__traceback__,
+            )
+            raise
+
+    async def _ainvoke_factory_async(
+        self,
+        dependency: IDependency,
+        solved_params: list[Any],
+    ) -> tuple[
+        Any,
+        AbstractContextManager[Any] | None,
+        AbstractAsyncContextManager[Any] | None,
+    ]:
+        if dependency.is_async and dependency.is_generator:
+            acm = async_generator_factory_cm(dependency.value, solved_params)
+            solved = await acm.__aenter__()
+            return solved, None, acm
+        if dependency.is_async:
+            coro = invoke_factory(dependency.value, solved_params)
+            if not inspect.isawaitable(coro):
+                raise InvalidFactoryException(
+                    "Async factory did not return an awaitable."
+                )
+            return await coro, None, None
+        if dependency.is_generator:
+            cm = generator_factory_cm(dependency.value, solved_params)
+            solved = cm.__enter__()
+            return solved, cm, None
+        return invoke_factory(dependency.value, solved_params), None, None
+
+    async def _abuild_factory_node(
+        self,
+        node: ResolvedNode,
+        active_scope: BaseScope | None,
+        solved_klasses: dict[Any, Any],
+        *,
+        singleton_key: Any,
+        cache_scope: BaseScope | None,
+        pending_singleton_teardowns: list[TeardownEntry] | None = None,
+    ) -> Any:
+        dependency = node.dependency
+        scoped_key = self._get_scoped_key(dependency)
+        placeholder = DependencyProxy(UnresolvedDependency(dependency.token))
+        solved_klasses[scoped_key] = placeholder
+
+        try:
+            solved_params: list[Any] = []
+            for param in node.parameters:
+                solved_params.append(
+                    await self._ainstantiate_node(
+                        param,
+                        active_scope,
+                        solved_klasses,
+                        pending_singleton_teardowns,
+                    )
+                )
+
+            solved, cm, acm = await self._ainvoke_factory_async(
+                dependency, solved_params
+            )
+
+            if _creates_proxy_cycle(placeholder, solved):
+                cycle_exc = CircularFactoryDependencyException(dependency.token)
+                await self._aclose_unregistered_factory_cm(
+                    cm=cm,
+                    acm=acm,
+                    exc_type=type(cycle_exc),
+                    exc_val=cycle_exc,
+                    exc_tb=cycle_exc.__traceback__,
+                )
+                raise cycle_exc
+
+            is_async_graph = node_graph_has_async(node)
+            if (
+                cache_scope is not None
+                and node.effective_lifetime is Lifetime.SCOPED
+            ):
+                await self._aregister_scoped_teardown_and_cache(
+                    cache_scope=cache_scope,
+                    scoped_key=scoped_key,
+                    solved=solved,
+                    cm=cm,
+                    acm=acm,
+                    is_async_graph=is_async_graph,
+                    token=dependency.token,
+                )
+            else:
+                if cm is not None or acm is not None:
+                    await self._aregister_factory_teardown(
+                        node,
+                        active_scope,
+                        cm=cm,
+                        acm=acm,
+                        pending_singleton_teardowns=pending_singleton_teardowns,
+                        singleton_key=singleton_key,
+                        singleton_value=solved,
+                        is_async_graph=is_async_graph,
+                    )
+                elif singleton_key is not None:
+                    with self._singleton_lock:
+                        self._singleton_instances[singleton_key] = solved
+                        if is_async_graph:
+                            self._async_singleton_keys.add(singleton_key)
+
+            setattr(placeholder, "_pydit_value", solved)
+            return solved
+        finally:
+            solved_klasses.pop(scoped_key, None)
+
+    async def _abuild_class_or_function_node(
+        self,
+        node: ResolvedNode,
+        active_scope: BaseScope | None,
+        solved_klasses: dict[Any, Any],
+        *,
+        singleton_key: Any,
+        cache_scope: BaseScope | None,
+        pending_singleton_teardowns: list[TeardownEntry] | None = None,
+    ) -> Any:
+        dependency = node.dependency
+        scoped_key = self._get_scoped_key(dependency)
+        proxies: list[DependencyProxy] = [
+            DependencyProxy(UnresolvedDependency(param.dependency.token))
+            for param in node.parameters
+        ]
+
+        if inspect.isclass(dependency.value):
+            solved = dependency.value(*proxies)
+        else:
+            solved = _wrap_injected_function(dependency.value, proxies)
+
+        solved_klasses[scoped_key] = solved
+
+        try:
+            if node.parameters:
+                solved_params: list[Any] = []
+                for param in node.parameters:
+                    solved_params.append(
+                        await self._ainstantiate_node(
+                            param,
+                            active_scope,
+                            solved_klasses,
+                            pending_singleton_teardowns,
+                        )
+                    )
+                for proxy, real in zip(proxies, solved_params):
+                    if _creates_proxy_cycle(proxy, real):
+                        raise CircularFactoryDependencyException(
+                            dependency.token
+                        )
+                    setattr(proxy, "_pydit_value", real)
+            is_async_graph = node_graph_has_async(node)
+            if singleton_key is not None:
+                with self._singleton_lock:
+                    self._singleton_instances[singleton_key] = solved
+                    if is_async_graph:
+                        self._async_singleton_keys.add(singleton_key)
+            if cache_scope is not None:
+                cache_scope._set_cached(
+                    scoped_key, solved, is_async_graph=is_async_graph
+                )
         finally:
             solved_klasses.pop(scoped_key, None)
 
