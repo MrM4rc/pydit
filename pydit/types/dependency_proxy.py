@@ -71,7 +71,7 @@ class DependencyProxy:
             return real_reduce()
 
         return self._get_real_dependency()
-    
+
     def __repr__(self) -> str:
         return repr(self._get_real_dependency())
 
@@ -86,6 +86,34 @@ class DependencyProxy:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self._get_real_dependency()(*args, **kwargs)
+
+    def __enter__(self) -> Any:
+        return self._get_real_dependency().__enter__()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> Any:
+        return self._get_real_dependency().__exit__(exc_type, exc_val, exc_tb)
+
+    def __aenter__(self) -> Any:
+        return self._get_real_dependency().__aenter__()
+
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> Any:
+        return self._get_real_dependency().__aexit__(exc_type, exc_val, exc_tb)
+
+    def __aiter__(self) -> Any:
+        return aiter(self._get_real_dependency())
+
+    def __anext__(self) -> Any:
+        return anext(self._get_real_dependency())
 
     def _get_real_dependency(self) -> Any:
         seen: set[int] = {id(self)}

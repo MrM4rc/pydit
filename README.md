@@ -21,6 +21,8 @@ PyDIT lets your business logic depend on abstractions (`typing.Protocol` or `abc
 - **Runtime structural `Protocol` matching**: Depend on `typing.Protocol` interfaces without forcing concrete classes to inherit from them — alongside `abc.ABC` inheritance and explicit tokens.
 - **Flexible injection styles**: Constructor (`__init__`), lazy `@pydit.inject()` properties, and sync/async function injection (`kwargs`, keyword-only `*`, and call-time overrides).
 - **Factories, singletons & circular graphs**: Runtime factory callables, thread-safe singleton caching, isolated `PyDit()` containers, and lazy `DependencyProxy` circular dependency resolution.
+- **Scoped lifetimes & resource teardown**: Explicit `transient`, `scoped`, and `singleton` lifetimes, `ContextVar`-isolated `container.scope(overrides=...)` blocks, nested scopes, and sync `yield` generator teardown in strict LIFO order.
+- **Async resolution, async factories & `async_scope`**: Native `await container.aget_value(...)`, `async def` and `AsyncIterator[T]` factories, `container.async_scope(overrides=...)` blocks, and unified sync/async LIFO teardown via `async with container:` / `await container.aclose()`.
 - **Explicit opt-in package scanning**: Discover `@injectable` and `@injectable_factory` targets on startup with `container.scan(...)`, `exclude` glob filters, and additive `tags` profiles.
 
 ## Install
@@ -252,6 +254,158 @@ create_service(user_data={"name": "Alice"})
 create_service(user_data={"name": "Alice"}, repository=custom_repo)
 ```
 
+### Lifetimes & Scopes
+
+PyDIT supports three explicit lifetimes via `Lifetime` (or string literals `"transient"`, `"scoped"`, `"singleton"`):
+
+- **`Lifetime.TRANSIENT`** *(default)*: Creates a new instance on every resolution.
+- **`Lifetime.SCOPED`**: Shares one instance per active `with container.scope():` block, isolated across threads, `asyncio` tasks, and separate `PyDit` instances via a per-container `ContextVar`.
+- **`Lifetime.SINGLETON`**: Caches one instance per container.
+
+Existing `singleton=True` / `singleton=False` call-site flags remain 100% backward-compatible (`singleton=True` maps to `Lifetime.SINGLETON`). Incompatible combinations (such as passing `singleton=True` with `lifetime="scoped"`, overriding a registered `"scoped"`/`"singleton"` dependency with a different lifetime, or registering a non-callable instance with `lifetime="scoped"`) raise `LifetimeConflictException`.
+
+```python
+from pydit import FunctionInject, Lifetime, PyDit
+
+container = PyDit()
+container.add_dependency(UnitOfWork, lifetime=Lifetime.SCOPED)
+container.add_dependency(UserRepo)  # transient; depends on UnitOfWork
+container.add_dependency(OrderRepo)  # transient; depends on UnitOfWork
+
+with container.scope(overrides={"tenant_id": "acme"}) as scope:
+    users = container.get_value(UserRepo)
+    orders = container.get_value(OrderRepo)
+    assert users.uow is orders.uow
+    assert scope.get_value(token="tenant_id") == "acme"
+```
+
+- **Nested scopes**: Each nested `with container.scope():` owns its own isolated `"scoped"` instance cache and teardown stack while inheriting only non-overridden `overrides` from its parent scope. Calling `outer.get_value(...)` explicitly targets `outer` even while an inner scope is active. Using a closed scope raises `ScopeClosedException`.
+- **Overrides contract**: `overrides` values are always treated as pre-built constants (even if callable), do not need to be globally registered, and are checked before the container registry by token, exact type, MRO, or `Protocol` compatibility. During `"singleton"` construction, global overrides are ignored; depending on a `"scoped"` dependency or an override-only key (directly or transitively) raises `CaptiveDependencyException`.
+- **Property injection compatibility**: `@container.inject()` checks active scope overrides before `instance.__dict__` caching and skips instance caching whenever resolution touches a scope directly or transitively.
+- **Sync `yield` resource teardown**: Generator factories annotated with `Iterator[T]` or `Generator[T, ...]` execute setup up to `yield`, propagate exceptions via `gen.throw(...)` (supporting `commit`/`rollback`/`close`), and enforce a single `yield`:
+
+```python
+from collections.abc import Iterator
+from pydit import PyDit
+
+container = PyDit()
+
+
+@container.factory(lifetime="scoped")
+def make_uow() -> Iterator[UnitOfWork]:
+    uow = UnitOfWork()
+    try:
+        yield uow
+        uow.commit()
+    except Exception:
+        uow.rollback()
+        raise
+    finally:
+        uow.close()
+
+
+with container.scope():
+    uow = container.get_value(UnitOfWork)
+# Teardowns run in strict LIFO order on scope exit.
+```
+
+- **Teardown ownership**: `"singleton"` `yield` factories (and `"transient"` `yield` factories constructed during singleton initialization) attach to the container's teardown stack and close in LIFO order via `with container:` or `container.close()` (keeping registrations intact). `"scoped"` and `"transient"` `yield` factories attach to the active scope (raising `NoActiveScopeException` outside a scope). `container.clear()` closes pending sync teardowns before clearing registrations and cached singletons.
+- **New exceptions** (all inheriting from `CustomException` and exported from `pydit`): `NoActiveScopeException`, `ScopeClosedException`, `CaptiveDependencyException`, and `LifetimeConflictException`.
+
+### Async Resolution, Async Factories & `async_scope`
+
+PyDIT natively supports asynchronous dependency graphs (`async def` factories, `AsyncIterator[T]` / `AsyncGenerator[T, ...]` resource factories, `await container.aget_value(...)`, `async with container.async_scope(...)`, and unified LIFO `await container.aclose()`).
+
+> Examples below use `FastAPI` and `httpx` purely as user-side application examples — PyDIT itself has zero runtime dependencies.
+
+#### App lifespan (`async with container:` / `await container.aclose()`)
+
+Register an async singleton resource (such as an `httpx.AsyncClient` or database pool) with `lifetime="singleton"`, resolve it on startup, and let `async with container:` (or an explicit `await container.aclose()`) run both sync and async singleton teardowns in strict LIFO order on shutdown:
+
+```python
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+import httpx
+from pydit import PyDit
+
+container = PyDit()
+
+
+@container.factory(lifetime="singleton")
+async def make_http_client() -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient() as client:
+        yield client
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async with container:
+        await container.aget_value(httpx.AsyncClient)
+        yield
+    # Calls `await container.aclose()` on exit, closing sync and async teardowns in LIFO order.
+
+
+app = FastAPI(lifespan=lifespan)
+```
+
+#### Request-scoped `async_scope` (FastAPI)
+
+Use a frozen dataclass key (such as `TenantId`) for strongly-typed per-request overrides, register a `"scoped"` async generator factory for your `AsyncSession` / `UnitOfWork`, and open an `async_scope` per HTTP request:
+
+```python
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from fastapi import Request
+from pydit import FunctionInject
+
+
+@dataclass(frozen=True)
+class TenantId:
+    value: str
+
+
+@container.factory(lifetime="scoped")
+async def make_uow(tenant: TenantId = FunctionInject()) -> AsyncIterator[UnitOfWork]:
+    # Works the same way for AsyncSession or any async unit of work
+    uow = UnitOfWork(tenant_id=tenant.value)
+    try:
+        yield uow
+        await uow.commit()
+    except BaseException:
+        await uow.rollback()
+        raise
+    finally:
+        await uow.close()
+
+
+@app.post("/orders")
+async def create_order(request: Request) -> dict[str, str]:
+    tenant_id = TenantId(value=request.headers["x-tenant-id"])
+    async with container.async_scope(overrides={TenantId: tenant_id}) as scope:
+        service = await scope.aget_value(OrderService)
+        # Inside the active async_scope, `await container.aget_value(OrderService)` also resolves against it.
+        await service.place_order()
+        return {"status": "ok"}
+```
+
+#### Background job-scoped example
+
+The same `TenantId` dataclass override pattern applies to async worker handlers outside HTTP requests:
+
+```python
+async def process_job(tenant_id: str, job_id: str) -> None:
+    async with container.async_scope(
+        overrides={TenantId: TenantId(value=tenant_id)}
+    ) as scope:
+        handler = await scope.aget_value(JobHandler)
+        await handler.handle(job_id)
+```
+
+- **Sync guard & atomic teardown**: `AsyncDependencyInSyncContextException` is raised when synchronous `get_value()` or `@container.inject()` encounters an async factory (or an async-constructed dependency graph), when a synchronous `container.scope()` tries to resolve a `"scoped"` or `"transient"` `async yield` factory, or during an atomic pre-check in sync `container.close()` / `container.clear()` when async teardowns are still pending — call `await container.aclose()` before `container.clear()`.
+- **Mixed sync/async & backward compatibility**: Calling `container.get_value(async_fn)` continues to work for `async def` callables whose injected dependencies are synchronous. Use `await container.aget_value(async_fn)` when its dependency graph contains async factories so those dependencies are resolved eagerly before returning the wrapper.
+- **Exports**: `AsyncScope` and `AsyncDependencyInSyncContextException` are exported directly from `pydit`.
+
 ### Singleton
 
 To cache and reuse a single instance per container, pass `singleton=True` to `@pydit.inject(...)` or `FunctionInject(...)`:
@@ -363,6 +517,8 @@ container.scan(
 - [x] Factory functions for runtime dependency construction
 - [x] Explicit package scanning and auto-discovery
 - [x] Singleton support
+- [x] Explicit lifetimes (`transient`, `scoped`, `singleton`), `ContextVar`-isolated scopes, overrides, and sync `yield` resource teardown
+- [x] Async dependency resolution (`aget_value`), async / `AsyncIterator[T]` factories, `async_scope`, and unified LIFO `aclose()`
 - [x] Inject values in function calls or class constructor `__init__` based on the arguments' signatures
 - [x] Add support for kwargs when inject values in functions
 

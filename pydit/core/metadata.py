@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 import threading
 from typing import Any
 
+from pydit.core.lifetimes import Lifetime
+
 
 PYDIT_METADATA_ATTR = "__pydit_injectable__"
 _scan_state = threading.local()
@@ -17,6 +19,7 @@ class InjectableMetadata:
     is_factory: bool = False
     tags: frozenset[str] = field(default_factory=frozenset)
     owner_module: str | None = None
+    lifetime: Lifetime = Lifetime.TRANSIENT
 
 
 def is_default_registration_suppressed() -> bool:
